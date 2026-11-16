@@ -2,12 +2,18 @@
   'use strict';
   const api=FollowupAPI,$=id=>document.getElementById(id);
   await api.login('admin');
-  const [events,communities]=await Promise.all([api.request('/events'),api.request('/communities')]);
+  let [events,communities]=await Promise.all([api.request('/events'),api.request('/communities')]);
   const eventFilter=document.createElement('select'); eventFilter.id='eventFilter';
-  eventFilter.innerHTML='<option value="">全部活动</option>'+events.map(e=>`<option value="${api.esc(e.id)}">${api.esc(e.name)}</option>`).join('');
   document.querySelector('.filters').prepend(eventFilter);
+  function renderEventOptions(selected=''){
+    eventFilter.innerHTML='<option value="">全部活动</option>'+events.map(e=>`<option value="${api.esc(e.id)}">${api.esc(e.name)}</option>`).join('');
+    $('importEvent').innerHTML='<option value="">选择活动</option>'+events.map(e=>`<option value="${api.esc(e.id)}">${api.esc(e.name)}</option>`).join('');
+    if(selected){eventFilter.value=selected;$('importEvent').value=selected}
+  }
+  renderEventOptions();
   $('clinicFilter').innerHTML='<option value="">全部院区</option>'+communities.map(c=>`<option value="${api.esc(c.id)}">${api.esc(c.name)}</option>`).join('');
-  document.querySelector('.sidefoot').textContent=`${communities.length} 个虚构社区 · 演示数据`;
+  $('staffCommunity').innerHTML='<option value="">选择社区</option>'+communities.map(c=>`<option value="${api.esc(c.id)}">${api.esc(c.name)}</option>`).join('');
+  document.querySelector('.sidefoot').textContent=`${communities.length} 个社区 · 管理员工作台`;
   let tasks=[],records=[],page='overview',level=0,drillCommunity='',drillDoctor='',audioUrl=null;
   const fmt=s=>s?new Date(s).toLocaleString('zh-CN',{hour12:false}):'—';
   function matches(t) {
@@ -63,7 +69,7 @@
     $('overlay').classList.add('show');
     if($('retryTranscription'))$('retryTranscription').onclick=async()=>{try{await api.request(`/followups/${id}/retry-transcription`,{method:'POST'});await load();await details(id)}catch(e){alert(e.message)}};
   }
-  document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>{page=b.dataset.go;['overview','hierarchy','records'].forEach(id=>$(id).classList.toggle('hide',id!==page));document.querySelectorAll('[data-go]').forEach(x=>x.classList.toggle('active',x===b));$('pageTitle').textContent={overview:'随访任务完成情况',hierarchy:'院区 / 医生 / 患者分层看板',records:'随访记录与档案'}[page]});
+  document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>{page=b.dataset.go;['overview','hierarchy','records','config'].forEach(id=>$(id).classList.toggle('hide',id!==page));document.querySelectorAll('[data-go]').forEach(x=>x.classList.toggle('active',x===b));$('pageTitle').textContent={overview:'随访任务完成情况',hierarchy:'院区 / 医生 / 患者分层看板',records:'随访记录与档案',config:'活动与任务配置'}[page]});
   $('hierarchy').onclick=e=>{const detail=e.target.closest('[data-detail]'),drill=e.target.closest('[data-drill]'),back=e.target.closest('[data-back]');if(detail)details(detail.dataset.detail);else if(back){level=+back.dataset.back;render()}else if(drill){if(level===0){drillCommunity=drill.dataset.drill;level=1}else if(level===1){drillDoctor=drill.dataset.drill;level=2}render()}};
   $('records').onclick=e=>{const b=e.target.closest('[data-detail]');if(b)details(b.dataset.detail)};
   $('close').onclick=()=>{$('overlay').classList.remove('show');$('listen').pause()};$('overlay').onclick=e=>{if(e.target===$('overlay'))$('close').click()};
@@ -78,5 +84,10 @@
     if($('search').value.trim())params.set('search',$('search').value.trim());
     try{const blob=await api.request('/followups/export?'+params);const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='followups-'+new Date().toISOString().slice(0,10)+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),5000)}catch(e){alert('导出失败：'+e.message)}
   };
+  function message(text,error=false){$('configMessage').textContent=text;$('configMessage').style.color=error?'#bd2732':'#119576'}
+  $('eventForm').onsubmit=async e=>{e.preventDefault();try{const created=await api.request('/events',{method:'POST',body:JSON.stringify({name:$('newEventName').value.trim()})});events=await api.request('/events');renderEventOptions(created.id);$('newEventName').value='';message('活动创建成功：'+created.name);await load()}catch(error){message(error.message,true)}};
+  $('staffForm').onsubmit=async e=>{e.preventDefault();try{const created=await api.request('/users',{method:'POST',body:JSON.stringify({community_id:$('staffCommunity').value,username:$('staffUsername').value.trim(),display_name:$('staffDisplayName').value.trim(),password:$('staffPassword').value})});$('staffPassword').value='';message('医护账号已创建：'+created.username)}catch(error){message(error.message,true)}};
+  $('importForm').onsubmit=async e=>{e.preventDefault();const file=$('importFile').files[0];if(!file)return;const body=new FormData();body.append('event_id',$('importEvent').value);body.append('file',file);try{const result=await api.request('/tasks/import',{method:'POST',body});message(`导入完成：新增患者 ${result.created_patients}，新增任务 ${result.created_tasks}，跳过已有任务 ${result.skipped_tasks}`);$('importFile').value='';await load()}catch(error){message(error.message,true)}};
+  $('downloadTemplate').onclick=()=>{const csv='\ufeffcommunity_code,patient_code,patient_name,doctor_username,sex,age\r\n';const url=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download='followup_tasks_template.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),5000)};
   document.querySelector('[data-go="overview"]').click(); await load();
 })();

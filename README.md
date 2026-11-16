@@ -9,7 +9,11 @@
 3. 运行 `docker compose --env-file .env -f infrastructure/compose.yaml exec api python /scripts/seed_demo.py` 导入演示数据。脚本导入 30 个社区及每社区 16 个虚构患者和任务。演示管理员 `admin`，医护账户 `staff01` 至 `staff30`，密码取自 `.env`。
 4. 打开 `http://localhost:8080/staff/` 或 `http://localhost:8080/admin/`。若 8080 已被占用，在 `.env` 设置 `HTTP_PORT=8081`，然后改用 8081 访问。
 
+管理员可在“活动与任务配置”中新建活动、创建社区医护账号，并下载模板导入任务 CSV。每行需要 `community_code,patient_code,patient_name,doctor_username`，可选 `sex,age`。单次最多 1000 行；新患者会建立档案，重复导入同一活动的任务会跳过，错误行会使整批回滚。演示环境中的 30 个社区代码和 `staff01` 至 `staff30` 账号由种子脚本创建。
+
 可运行 `docker compose --env-file .env -f infrastructure/compose.yaml exec -T -e SMOKE_BASE_URL=http://localhost:8000/api/v1 api python /scripts/smoke_test.py`，用合成 WAV 验证登录、权限隔离、幂等上传、转录和导出。脚本使用容器中的虚构账户密码。若提供 `SMOKE_AUDIO_FILE=/scripts/某个合成语音.wav`，还会校验非空转录文本。
+
+`docker compose --env-file .env -f infrastructure/compose.yaml exec -T -e SMOKE_BASE_URL=http://localhost:8000/api/v1 api python /scripts/test_task_management.py` 验证活动、医护账号和原子 CSV 导入，结束时清除测试档案。
 
 若本机已有 FunASR HTTP 服务，在 `.env` 中设置 `ASR_BACKEND=server`、`ASR_MODEL=sensevoice` 和 `ASR_SERVER_URL=http://host.docker.internal:10095/v1/audio/transcriptions`；该接口返回的秒级时间戳会转换为数据库中的毫秒。若需要在 Worker 容器里运行 FunASR Python SDK，可叠加 `-f infrastructure/compose.cpu.yaml` 并设置 `ASR_BACKEND=funasr`；该镜像需要额外下载模型和依赖。
 

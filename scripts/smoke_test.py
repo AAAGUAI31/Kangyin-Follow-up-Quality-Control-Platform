@@ -36,15 +36,17 @@ def login(username, password):
     assert status == 200, result
     return result["access_token"]
 
-def main():
+def wait_for_health():
     for _ in range(30):
         try:
             if call("GET", "/health")[0] == 200:
-                break
+                return
         except urllib.error.URLError:
             time.sleep(2)
-    else:
-        raise RuntimeError("API did not become healthy")
+    raise RuntimeError("API did not become healthy")
+
+def main():
+    wait_for_health()
     staff = login("staff01", os.environ["STAFF_PASSWORD"])
     other = login("staff02", os.environ["STAFF_PASSWORD"])
     administrator = login("admin", os.environ["ADMIN_PASSWORD"])

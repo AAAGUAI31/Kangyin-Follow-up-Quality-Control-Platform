@@ -3,12 +3,13 @@ import csv
 import io
 from datetime import datetime, timezone
 from pathlib import Path
-from fastapi import FastAPI, Depends, HTTPException, Header, UploadFile, File
+from fastapi import FastAPI, Depends, HTTPException, Header, UploadFile, File, Form
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select, func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from .security import db_session, current_user, admin, verify_password, token_for
+from .security import db_session, current_user, admin, verify_password, token_for, hash_password
 from .models import User, Community, Patient, Event, Task, Record, Job, Transcript, Audit, now
 from .storage import LocalStorage
 
@@ -50,6 +51,24 @@ class Finalize(BaseModel):
     duration_seconds: int = Field(ge=0, le=86400)
     note: str = Field(default="", max_length=4000)
 
+class NewEvent(BaseModel):
+    name: str = Field(min_length=2, max_length=160)
+    starts_at: datetime | None = None
+    ends_at: datetime | None = None
+
+class NewStaff(BaseModel):
+    community_id: str
+    username: str = Field(min_length=3, max_length=80, pattern=r"^[A-Za-z0-9_.-]+$")
+    display_name: str = Field(min_length=1, max_length=80)
+    password: str = Field(min_length=12, max_length=128)
+
+class NewPatient(BaseModel):
+    community_id: str
+    patient_code: str = Field(min_length=1, max_length=40)
+    name: str = Field(min_length=1, max_length=80)
+    sex: str | None = None
+    age: int | None = Field(default=None, ge=0, le=130)
+
 @app.get("/api/v1/health")
 def health(): return {"status": "ok"}
 
@@ -70,11 +89,42 @@ def me(user: User = Depends(current_user)):
 def events(db: Session = Depends(db_session), user: User = Depends(current_user)):
     return [{"id": e.id, "name": e.name, "starts_at": e.starts_at, "ends_at": e.ends_at} for e in db.scalars(select(Event).order_by(Event.starts_at.desc())).all()]
 
+@app.post("/api/v1/events")
+def create_event(body: NewEvent, db: Session = Depends(db_session), user: User = Depends(admin)):
+    name = body.name.strip()
+    if len(name) < 2: raise HTTPException(422, "活动名称至少 2 个字符")
+    if body.starts_at and body.ends_at and body.ends_at <= body.starts_at:
+        raise HTTPException(422, "结束时间必须晚于开始时间")
+    if db.scalar(select(Event).where(Event.name == name)):
+        raise HTTPException(409, "活动名称已存在")
+    event = Event(name=name, starts_at=body.starts_at, ends_at=body.ends_at)
+    db.add(event); db.flush(); audit(db, user, "create_event", event.id); db.commit()
+    return {"id": event.id, "name": event.name, "starts_at": event.starts_at, "ends_at": event.ends_at}
+
 @app.get("/api/v1/communities")
 def communities(db: Session = Depends(db_session), user: User = Depends(current_user)):
     q = select(Community).order_by(Community.code)
     if user.role != "admin": q = q.where(Community.id == user.community_id)
     return [{"id": c.id, "code": c.code, "name": c.name} for c in db.scalars(q).all()]
+
+@app.get("/api/v1/users")
+def users(community_id: str | None = None, db: Session = Depends(db_session), user: User = Depends(admin)):
+    q = select(User).where(User.role == "staff").order_by(User.username)
+    if community_id: q = q.where(User.community_id == community_id)
+    return [{"id": u.id, "username": u.username, "display_name": u.display_name, "community_id": u.community_id} for u in db.scalars(q).all()]
+
+@app.post("/api/v1/users")
+def create_staff(body: NewStaff, db: Session = Depends(db_session), user: User = Depends(admin)):
+    if not db.get(Community, body.community_id): raise HTTPException(404, "社区不存在")
+    if not body.display_name.strip(): raise HTTPException(422, "医护姓名不能为空")
+    if db.scalar(select(User).where(User.username == body.username)): raise HTTPException(409, "账号已存在")
+    staff = User(community_id=body.community_id, username=body.username, display_name=body.display_name.strip(), role="staff", password_hash=hash_password(body.password))
+    db.add(staff)
+    try:
+        db.flush(); audit(db, user, "create_staff", staff.id); db.commit()
+    except IntegrityError:
+        db.rollback(); raise HTTPException(409, "账号已存在")
+    return {"id": staff.id, "username": staff.username, "display_name": staff.display_name, "community_id": staff.community_id}
 
 @app.get("/api/v1/patients")
 def patients(community_id: str | None = None, search: str = "", limit: int = 100, db: Session = Depends(db_session), user: User = Depends(current_user)):
@@ -83,6 +133,18 @@ def patients(community_id: str | None = None, search: str = "", limit: int = 100
     elif community_id: q = q.where(Patient.community_id == community_id)
     if search: q = q.where((Patient.name.contains(search)) | (Patient.patient_code.contains(search)))
     return [{"id": p.id, "community_id": p.community_id, "patient_code": p.patient_code, "name": p.name, "sex": p.sex, "age": p.age} for p in db.scalars(q.limit(min(limit, 500))).all()]
+
+@app.post("/api/v1/patients")
+def create_patient(body: NewPatient, db: Session = Depends(db_session), user: User = Depends(admin)):
+    if not db.get(Community, body.community_id): raise HTTPException(404, "社区不存在")
+    if not body.patient_code.strip() or not body.name.strip(): raise HTTPException(422, "患者编号和姓名不能为空")
+    patient = Patient(community_id=body.community_id, patient_code=body.patient_code.strip(), name=body.name.strip(), sex=body.sex, age=body.age)
+    db.add(patient)
+    try:
+        db.flush(); audit(db, user, "create_patient", patient.id); db.commit()
+    except IntegrityError:
+        db.rollback(); raise HTTPException(409, "患者编号已存在")
+    return {"id": patient.id, "community_id": patient.community_id, "patient_code": patient.patient_code, "name": patient.name}
 
 @app.get("/api/v1/tasks")
 def tasks(event_id: str | None = None, community_id: str | None = None, assigned_user_id: str | None = None, status: str | None = None, db: Session = Depends(db_session), user: User = Depends(current_user)):
@@ -94,6 +156,64 @@ def tasks(event_id: str | None = None, community_id: str | None = None, assigned
     if event_id: q = q.where(Task.event_id == event_id)
     if status: q = q.where(Task.status == status)
     return [{"id": t.id, "event_id": e.id, "event_name": e.name, "community_id": c.id, "community_name": c.name, "patient_id": p.id, "patient_code": p.patient_code, "patient_name": p.name, "sex": p.sex, "age": p.age, "assigned_user_id": t.assigned_user_id, "doctor_name": doctor.display_name if doctor else "未分配", "status": t.status, "effective_record_id": t.effective_record_id} for t, p, c, e, doctor in db.execute(q.order_by(Patient.patient_code).limit(50000)).all()]
+
+@app.post("/api/v1/tasks/import")
+async def import_tasks(event_id: str = Form(...), file: UploadFile = File(...), db: Session = Depends(db_session), user: User = Depends(admin)):
+    if not db.get(Event, event_id): raise HTTPException(404, "活动不存在")
+    raw = await file.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024: raise HTTPException(413, "CSV 超过 1 MB")
+    try:
+        reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")))
+        required = {"community_code", "patient_code", "patient_name", "doctor_username"}
+        if not reader.fieldnames or not required.issubset(reader.fieldnames):
+            raise HTTPException(422, "CSV 必须包含 community_code, patient_code, patient_name, doctor_username")
+        rows = list(reader)
+    except UnicodeDecodeError:
+        raise HTTPException(422, "CSV 必须使用 UTF-8 编码")
+    if not rows or len(rows) > 1000: raise HTTPException(422, "CSV 必须包含 1 至 1000 行")
+    communities_by_code = {c.code: c for c in db.scalars(select(Community)).all()}
+    doctors_by_name = {u.username: u for u in db.scalars(select(User).where(User.role == "staff")).all()}
+    patients_by_key = {(p.community_id, p.patient_code): p for p in db.scalars(select(Patient)).all()}
+    existing = set(db.scalars(select(Task.patient_id).where(Task.event_id == event_id)).all())
+    seen = set()
+    created_patients = created_tasks = skipped_tasks = 0
+    for line, row in enumerate(rows, start=2):
+        code = (row.get("community_code") or "").strip()
+        patient_code = (row.get("patient_code") or "").strip()
+        patient_name = (row.get("patient_name") or "").strip()
+        username = (row.get("doctor_username") or "").strip()
+        if not code or not patient_code or not patient_name or not username:
+            raise HTTPException(422, f"第 {line} 行缺少必填字段")
+        key = (code, patient_code)
+        if key in seen: raise HTTPException(422, f"第 {line} 行患者重复")
+        seen.add(key)
+        community = communities_by_code.get(code)
+        doctor = doctors_by_name.get(username)
+        if not community or not doctor or doctor.community_id != community.id:
+            raise HTTPException(422, f"第 {line} 行社区或医生无效")
+        patient = patients_by_key.get((community.id, patient_code))
+        if patient and patient.name != patient_name:
+            raise HTTPException(422, f"第 {line} 行患者编号与姓名不一致")
+        if not patient:
+            sex = (row.get("sex") or "").strip() or None
+            age_raw = (row.get("age") or "").strip()
+            if sex and sex not in ("男", "女", "其他"): raise HTTPException(422, f"第 {line} 行性别无效")
+            if age_raw and (not age_raw.isdigit() or int(age_raw) > 130): raise HTTPException(422, f"第 {line} 行年龄无效")
+            patient = Patient(community_id=community.id, patient_code=patient_code, name=patient_name, sex=sex, age=int(age_raw) if age_raw else None)
+            db.add(patient); db.flush()
+            patients_by_key[(community.id, patient_code)] = patient
+            created_patients += 1
+        if patient.id in existing:
+            skipped_tasks += 1
+        else:
+            db.add(Task(event_id=event_id, patient_id=patient.id, assigned_user_id=doctor.id))
+            existing.add(patient.id)
+            created_tasks += 1
+    try:
+        db.flush(); audit(db, user, "import_tasks", event_id); db.commit()
+    except IntegrityError:
+        db.rollback(); raise HTTPException(409, "导入期间发生编号冲突，请刷新后重试")
+    return {"created_patients": created_patients, "created_tasks": created_tasks, "skipped_tasks": skipped_tasks}
 
 @app.get("/api/v1/dashboard/summary")
 def summary(event_id: str | None = None, community_id: str | None = None, db: Session = Depends(db_session), user: User = Depends(current_user)):
