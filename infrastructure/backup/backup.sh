@@ -17,6 +17,7 @@ mkdir -p -- "$partial/audio"
 
 docker compose --env-file "$repo_root/.env" -f "$repo_root/infrastructure/compose.yaml" exec -T postgres \
   pg_dump -U followup -Fc followup > "$partial/followup.dump"
+git -C "$repo_root" rev-parse HEAD > "$partial/code_version.txt"
 
 previous="$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '20*T*Z' | sort | tail -n 1)"
 if [ -n "$previous" ] && [ -d "$previous/audio" ]; then
@@ -27,7 +28,7 @@ fi
 
 (
   cd "$partial"
-  sha256sum followup.dump > checksums.sha256
+  sha256sum followup.dump code_version.txt > checksums.sha256
   find audio -type f -print0 | sort -z | xargs -0 -r sha256sum >> checksums.sha256
   sha256sum -c checksums.sha256 >/dev/null
 )

@@ -8,5 +8,6 @@ if ($LASTEXITCODE -ne 0) { throw 'pg_dump failed' }
 Copy-Item -LiteralPath "$root/data/postgres/backup-$stamp.dump" -Destination "$Destination/followup-$stamp.dump"
 Remove-Item -LiteralPath "$root/data/postgres/backup-$stamp.dump"
 Compress-Archive -Path "$root/data/audio" -DestinationPath "$Destination/audio-$stamp.zip"
-Get-FileHash "$Destination/followup-$stamp.dump", "$Destination/audio-$stamp.zip" -Algorithm SHA256 | Export-Csv "$Destination/checksums-$stamp.csv" -NoTypeInformation
+git -C "$root" rev-parse HEAD | Set-Content -LiteralPath "$Destination/code-version-$stamp.txt"
+Get-FileHash "$Destination/followup-$stamp.dump", "$Destination/audio-$stamp.zip", "$Destination/code-version-$stamp.txt" -Algorithm SHA256 | Export-Csv "$Destination/checksums-$stamp.csv" -NoTypeInformation
 

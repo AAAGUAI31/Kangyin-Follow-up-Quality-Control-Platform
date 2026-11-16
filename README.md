@@ -19,7 +19,7 @@ GPU 主机验证驱动和容器 GPU 后，使用 `-f infrastructure/compose.yaml
 
 ## 备份
 
-`infrastructure/backup/backup.ps1 -Destination <独立备份盘目录>` 导出数据库与音频副本和 SHA-256 清单。在一台干净的主机上启动数据库后，运行 `infrastructure/backup/restore.ps1 -Dump <dump文件> -AudioZip <音频zip>`，再登录管理端播放抽样录音并检查转录。恢复脚本会清理目标数据库中的已有表，只能用于空白演练环境。定期运行 `docker compose --env-file .env -f infrastructure/compose.yaml exec api python /scripts/verify_storage.py` 可检查丢失、哈希不符和孤儿音频。
+`infrastructure/backup/backup.ps1 -Destination <独立备份盘目录>` 导出数据库、音频副本、代码版本和 SHA-256 清单。在一台干净的主机上启动数据库后，运行 `infrastructure/backup/restore.ps1 -Dump <dump文件> -AudioZip <音频zip> -Checksums <校验CSV>`，再登录管理端播放抽样录音并检查转录。恢复脚本先校验文件哈希，再清理目标数据库中的已有表，因此只能用于空白演练环境。定期运行 `docker compose --env-file .env -f infrastructure/compose.yaml exec api python /scripts/verify_storage.py` 可检查丢失、哈希不符和孤儿音频。
 
 Linux 正式主机可将 `BACKUP_ROOT` 设为独立加密备份盘的绝对路径，运行 `infrastructure/backup/backup.sh`；脚本每天导出数据库，音频使用硬链接快照复用未变化文件，并逐文件生成及验证 SHA-256。`infrastructure/backup/followup-backup.service.example` 和 `.timer.example` 是每日 02:00 运行的 systemd 模板，部署时需按实际仓库位置修改 `ExecStart` 并配置 `/etc/followup-backup.conf`。异地副本仍需按机构批准的渠道另行配置。
 
