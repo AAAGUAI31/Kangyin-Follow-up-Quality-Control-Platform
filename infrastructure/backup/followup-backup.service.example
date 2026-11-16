@@ -1,0 +1,9 @@
+[Unit]
+Description=Community follow-up daily backup
+After=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/followup-backup.conf
+ExecStart=/srv/community-followup/infrastructure/backup/backup.sh
+

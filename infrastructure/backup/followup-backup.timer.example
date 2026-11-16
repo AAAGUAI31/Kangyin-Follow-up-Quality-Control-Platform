@@ -1,0 +1,10 @@
+[Unit]
+Description=Run community follow-up backup daily
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+Persistent=true
+Unit=followup-backup.service
+
+[Install]
+WantedBy=timers.target

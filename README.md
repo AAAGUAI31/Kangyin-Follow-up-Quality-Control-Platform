@@ -21,6 +21,8 @@ GPU 主机验证驱动和容器 GPU 后，使用 `-f infrastructure/compose.yaml
 
 `infrastructure/backup/backup.ps1 -Destination <独立备份盘目录>` 导出数据库与音频副本和 SHA-256 清单。在一台干净的主机上启动数据库后，运行 `infrastructure/backup/restore.ps1 -Dump <dump文件> -AudioZip <音频zip>`，再登录管理端播放抽样录音并检查转录。恢复脚本会清理目标数据库中的已有表，只能用于空白演练环境。定期运行 `docker compose --env-file .env -f infrastructure/compose.yaml exec api python /scripts/verify_storage.py` 可检查丢失、哈希不符和孤儿音频。
 
+Linux 正式主机可将 `BACKUP_ROOT` 设为独立加密备份盘的绝对路径，运行 `infrastructure/backup/backup.sh`；脚本每天导出数据库，音频使用硬链接快照复用未变化文件，并逐文件生成及验证 SHA-256。`infrastructure/backup/followup-backup.service.example` 和 `.timer.example` 是每日 02:00 运行的 systemd 模板，部署时需按实际仓库位置修改 `ExecStart` 并配置 `/etc/followup-backup.conf`。异地副本仍需按机构批准的渠道另行配置。
+
 ## 本机验收记录（2026-11-16）
 
 本机演示栈在 8081 端口运行，复用已有 FunASR SenseVoice 容器。合成语音完成了登录、权限隔离、哈希校验与重传、授权播放、转录全文保存、重新转录版本和 CSV 导出。Mock Worker 下的 5、10、20、30、50 并发上传均成功，600 条 PostgreSQL 队列任务全部完成。隔离数据库恢复演练恢复了任务、录音记录和转录，并逐条核对音频 SHA-256。上述测试使用虚构账户与合成音频；尚未在 4090 主机、Cloudflare Tunnel 或真实多设备网络完成验收。
