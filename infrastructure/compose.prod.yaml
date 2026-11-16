@@ -1,0 +1,34 @@
+services:
+  api:
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: ${API_MEMORY_LIMIT:-2g}
+    environment:
+      APP_ENV: production
+  worker:
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 256
+    mem_limit: ${WORKER_MEMORY_LIMIT:-16g}
+    environment:
+      APP_ENV: production
+  postgres:
+    security_opt: [no-new-privileges:true]
+    pids_limit: 256
+    mem_limit: ${DB_MEMORY_LIMIT:-8g}
+  nginx:
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx:size=64m
+      - /var/run:size=16m
+      - /tmp:size=64m
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+

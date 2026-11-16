@@ -15,7 +15,13 @@
 
 ## 服务器部署
 
-GPU 主机验证驱动和容器 GPU 后，使用 `-f infrastructure/compose.yaml -f infrastructure/compose.gpu.yaml` 启动，设置 `ASR_BACKEND=funasr`、`ASR_DEVICE=cuda`。在切换前验证模型在现有 FunASR 环境中的实际兼容性。Nginx 仅绑定本机 8080，Cloudflare Named Tunnel 可指向它。正式患者数据前，需完成机构授权、权限测试、独立加密备份和恢复演练。不要直接复用演示密码。
+GPU 主机验证驱动和容器 GPU 后，使用 `-f infrastructure/compose.yaml -f infrastructure/compose.gpu.yaml -f infrastructure/compose.prod.yaml` 启动，设置 `ASR_BACKEND=funasr`、`ASR_DEVICE=cuda`。生产覆盖文件启用只读容器文件系统、权限和资源限制；内存限制可由环境变量调整。在切换前验证模型在现有 FunASR 环境中的实际兼容性。Nginx 仅绑定本机 8080，Cloudflare Named Tunnel 可指向它。正式患者数据前，需完成机构授权、权限测试、独立加密备份和恢复演练。不要直接复用演示密码。
+
+在目标主机先设置与驱动兼容且实际存在的 `CUDA_PROBE_IMAGE`，运行 `scripts/server_preflight.sh` 检查 NVIDIA、Docker GPU 可见性和生产 Compose 配置。这个脚本不部署应用，也不验证 GPU 转录质量；部署后仍需用合成语音完成 M5 验收。
+
+正式主机可在 `.env` 设置 `DATA_ROOT=/srv/followup-data` 等仓库外的持久化目录；默认仍使用仓库下的 `data/`。Linux 备份脚本使用 `AUDIO_SOURCE` 指向该目录下的 `audio/`，并将 `BACKUP_ROOT` 指向独立加密备份盘。
+
+`infrastructure/cloudflared.example.yml` 展示正式 hostname 指向本机 Nginx 的规则。将该规则合并进服务器上已有的 Named Tunnel 配置，并保留其他业务规则及末尾的 404 规则；不要直接覆盖现有 Tunnel。正式域名和机构授权确认后，再做 20/50/100 MB 上传、长期连接和多设备测试。
 
 ## 备份
 

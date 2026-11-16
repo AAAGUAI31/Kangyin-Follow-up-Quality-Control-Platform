@@ -1,0 +1,9 @@
+# Merge the hostname rule into the existing Named Tunnel configuration.
+# Replace all placeholders on the approved 4090 host; do not overwrite other ingress rules.
+tunnel: <existing-tunnel-id>
+credentials-file: /etc/cloudflared/<existing-tunnel-id>.json
+ingress:
+  - hostname: <approved-followup-hostname>
+    service: http://127.0.0.1:8080
+  - service: http_status:404
+

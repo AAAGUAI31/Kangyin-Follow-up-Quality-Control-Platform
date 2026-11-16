@@ -6,7 +6,7 @@ services:
       POSTGRES_USER: followup
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
     volumes:
-      - ../data/postgres:/var/lib/postgresql/data
+      - ${DATA_ROOT:-../data}/postgres:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U followup"]
       interval: 5s
@@ -20,7 +20,7 @@ services:
     env_file: ../.env
     command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
     volumes:
-      - ../data:/data
+      - ${DATA_ROOT:-../data}:/data
       - ../scripts:/scripts:ro
     depends_on:
       postgres: {condition: service_healthy}
@@ -40,8 +40,8 @@ services:
     env_file: ../.env
     command: sh -c "sleep 10 && python -m app.workers.asr_worker"
     volumes:
-      - ../data/audio:/data/audio:ro
-      - ../data/models:/data/models
+      - ${DATA_ROOT:-../data}/audio:/data/audio:ro
+      - ${DATA_ROOT:-../data}/models:/data/models
     environment:
       MODELSCOPE_CACHE: /data/models
     extra_hosts:
