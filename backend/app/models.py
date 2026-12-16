@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import String, Integer, DateTime, ForeignKey, Text, JSON, Boolean, UniqueConstraint
+from sqlalchemy import CheckConstraint, String, Integer, DateTime, ForeignKey, Text, JSON, Boolean, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 from .db import Base
 
@@ -46,13 +46,22 @@ class Task(Base):
     event_id: Mapped[str] = mapped_column(ForeignKey("events.id"))
     patient_id: Mapped[str] = mapped_column(ForeignKey("patients.id"))
     assigned_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    is_shared: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="pending")
     effective_record_id: Mapped[str | None] = mapped_column(String(36))
 
 class Record(Base):
     __tablename__ = "followup_records"
+    __table_args__ = (CheckConstraint(
+        "(kind = 'patient' AND group_round IS NULL) OR "
+        "(kind = 'group' AND community_id IS NOT NULL AND group_round IS NOT NULL AND group_round BETWEEN 1 AND 5)",
+        name="record_kind_fields"),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
-    task_id: Mapped[str] = mapped_column(ForeignKey("followup_tasks.id"))
+    kind: Mapped[str] = mapped_column(String(16), default="patient")
+    community_id: Mapped[str | None] = mapped_column(ForeignKey("communities.id"))
+    group_round: Mapped[int | None] = mapped_column(Integer)
+    draft_state: Mapped[str] = mapped_column(String(16), default="finalized")
+    device_id: Mapped[str | None] = mapped_column(String(80))
     staff_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
     created_by: Mapped[str] = mapped_column(ForeignKey("users.id"))
     consent_recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
@@ -67,6 +76,13 @@ class Record(Base):
     note: Mapped[str | None] = mapped_column(Text)
     idempotency_key: Mapped[str | None] = mapped_column(String(120), unique=True)
 
+class RecordTask(Base):
+    __tablename__ = "followup_record_tasks"
+    __table_args__ = (UniqueConstraint("record_id", "sort_order"),)
+    record_id: Mapped[str] = mapped_column(ForeignKey("followup_records.id", ondelete="CASCADE"), primary_key=True)
+    task_id: Mapped[str] = mapped_column(ForeignKey("followup_tasks.id"), primary_key=True, index=True)
+    sort_order: Mapped[int] = mapped_column(Integer)
+
 class Job(Base):
     __tablename__ = "transcription_jobs"
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
@@ -78,6 +94,18 @@ class Job(Base):
     available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     last_error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class AudioChunk(Base):
+    __tablename__ = "audio_chunks"
+    __table_args__ = (UniqueConstraint("record_id", "segment_no", "chunk_no"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
+    record_id: Mapped[str] = mapped_column(ForeignKey("followup_records.id"))
+    segment_no: Mapped[int] = mapped_column(Integer)
+    chunk_no: Mapped[int] = mapped_column(Integer)
+    audio_key: Mapped[str] = mapped_column(String(180))
+    sha256: Mapped[str] = mapped_column(String(64))
+    size: Mapped[int] = mapped_column(Integer)
+    mime: Mapped[str] = mapped_column(String(80))
 
 class Transcript(Base):
     __tablename__ = "transcripts"

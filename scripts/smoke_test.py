@@ -36,6 +36,14 @@ def login(username, password):
     assert status == 200, result
     return result["access_token"]
 
+def select_staff(username):
+    status, directory = call("GET", "/staff/directory")
+    assert status == 200, directory
+    doctor = next(d for d in directory["doctors"] if d.get("username") == username)
+    status, result = call("POST", "/staff/select/" + doctor["id"])
+    assert status == 200, result
+    return result["access_token"]
+
 def wait_for_health():
     for _ in range(30):
         try:
@@ -47,9 +55,9 @@ def wait_for_health():
 
 def main():
     wait_for_health()
-    staff = login("staff01", os.environ["STAFF_PASSWORD"])
-    other = login("staff02", os.environ["STAFF_PASSWORD"])
-    administrator = login("admin", os.environ["ADMIN_PASSWORD"])
+    staff = select_staff("staff01")
+    other = select_staff("staff02")
+    administrator = login("aaaguai", os.environ["ADMIN_PASSWORD"])
     status, tasks = call("GET", "/tasks", staff)
     assert status == 200 and tasks, (status, tasks)
     task = tasks[0]

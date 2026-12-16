@@ -1,6 +1,7 @@
 """Verify 600 queued jobs drain without loss; cleans its synthetic records."""
 from sqlalchemy import delete, func, select
 from app.db import SessionLocal
+from app.participants import link_tasks, rosters
 from app.models import Job, Record, Transcript, now
 from app.workers.asr_worker import claim, process, MockTranscriber
 
@@ -17,11 +18,13 @@ def cleanup():
 def main():
     cleanup()
     with SessionLocal.begin() as db:
-        source = db.scalar(select(Record).where(Record.audio_key.is_not(None)).limit(1))
+        source = db.scalar(select(Record).where(Record.audio_key.is_not(None), Record.kind == "patient").limit(1))
         assert source, "a synthetic uploaded recording is required"
+        task_ids = rosters(db, [source.id])[source.id]["task_ids"]
         for _ in range(600):
-            record = Record(task_id=source.task_id, staff_id=source.staff_id, created_by=source.created_by, consent_recorded_at=now(), completed_at=now(), audio_key=source.audio_key, audio_sha256=source.audio_sha256, audio_bytes=source.audio_bytes, audio_mime=source.audio_mime, upload_status="uploaded", duration_seconds=1, note=MARKER)
+            record = Record(staff_id=source.staff_id, created_by=source.created_by, consent_recorded_at=now(), completed_at=now(), audio_key=source.audio_key, audio_sha256=source.audio_sha256, audio_bytes=source.audio_bytes, audio_mime=source.audio_mime, upload_status="uploaded", duration_seconds=1, note=MARKER)
             db.add(record); db.flush()
+            link_tasks(db, record, task_ids)
             db.add(Job(record_id=record.id, status="queued"))
     try:
         with SessionLocal() as db:

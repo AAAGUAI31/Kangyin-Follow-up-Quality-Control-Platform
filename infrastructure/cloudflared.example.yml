@@ -3,7 +3,7 @@
 tunnel: <existing-tunnel-id>
 credentials-file: /etc/cloudflared/<existing-tunnel-id>.json
 ingress:
-  - hostname: <approved-followup-hostname>
+  - hostname: followup.example.org
     service: http://127.0.0.1:8080
   - service: http_status:404
 

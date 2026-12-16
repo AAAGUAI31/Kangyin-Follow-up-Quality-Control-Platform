@@ -1,0 +1,154 @@
+(async()=>{
+  'use strict';
+  const api=FollowupAPI,$=id=>document.getElementById(id);
+  api.useRole('staff');
+  const directory=await api.request('/staff/directory');
+  const deviceId=localStorage.getItem('followup_device_v2')||(crypto.randomUUID?.()||Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join(''));
+  localStorage.setItem('followup_device_v2',deviceId);
+  const pendingKey=id=>'followup_pending_v2_'+id;
+  let mode='patient',tasks=[],doctor=null,chosen=new Set(),creating=false,active=null,meta=null,recorder=null,stream=null,timer=null,started=0,elapsedBase=0,syncing=false,stopping=false,syncPromise=null;
+  const db=await new Promise((resolve,reject)=>{const r=indexedDB.open('followup_recordings_v2',1);r.onupgradeneeded=()=>r.result.createObjectStore('chunks',{keyPath:'key'});r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});
+  const storeOp=(write,fn)=>new Promise((resolve,reject)=>{const tx=db.transaction('chunks',write?'readwrite':'readonly'),store=tx.objectStore('chunks');let result;fn(store,value=>result=value);tx.oncomplete=()=>resolve(result);tx.onerror=()=>reject(tx.error)});
+  const saveChunk=item=>storeOp(true,store=>store.put(item));
+  const dropChunk=key=>storeOp(true,store=>store.delete(key));
+  const localChunks=async id=>(await storeOp(false,(store,done)=>{const r=store.getAll();r.onsuccess=()=>done(r.result)})).filter(x=>x.recordId===id).sort((a,b)=>a.segment-b.segment||a.index-b.index);
+  const saveMeta=()=>{if(meta)localStorage.setItem(pendingKey(meta.recordId),JSON.stringify(meta))};
+  const oldMeta=id=>{try{return JSON.parse(localStorage.getItem(pendingKey(id))||'null')}catch{return null}};
+  const format=n=>`${String(Math.floor(n/60)).padStart(2,'0')}:${String(n%60).padStart(2,'0')}`;
+  const labels=people=>people.map(p=>p.patient_name+'（'+p.patient_code+'）').join('、');
+  function resetSelection(ids=[]){
+    chosen=new Set(ids);
+    $('consentConfirmed').checked=false;
+  }
+  function togglePatient(id){
+    if(active||creating)return;
+    if(chosen.has(id))chosen.delete(id);else chosen.add(id);
+    $('consentConfirmed').checked=false;
+    render();
+  }
+  const stage=name=>{['selection','recordPage','review','done'].forEach(id=>$(id).classList.toggle('hidden',id!==name));const n=name==='selection'?1:name==='recordPage'?2:3;$('stageTag').textContent=`步骤 ${n} / 3`;[1,2,3].forEach(i=>$('s'+i).classList.toggle('on',i<=n))};
+  function render(){
+    const group=mode==='group';
+    $('patientMode').classList.toggle('active',!group);$('groupMode').classList.toggle('active',group);
+    $('patientPicker').classList.toggle('hidden',group);$('groupPicker').classList.toggle('hidden',!group);
+    $('workbenchTitle').textContent='康音留痕 · 医护工作台';
+    $('workbenchSubtitle').textContent=group?'选择服务站、医生和活动序号，全程录音':'选择服务站、医生和患者，完成录音随访';
+    $('selectionTitle').textContent=group?'开始团体活动':'开始患者随访';
+    $('selectionSubtitle').textContent=group?'请选择卫生服务中心、服务站、医生及第几次活动。':'请先选择卫生服务中心、服务站、医生及本次患者。';
+    $('doctorHint').textContent=group?'同一活动序号可录多场。':'选择服务站和医生后显示该医生的随访任务。';
+    $('consentText').textContent=group?'已向在场人员告知并取得录音同意':'已确认所有患者身份并取得录音授权';
+    const q=$('patientSearch').value.trim().toLowerCase();
+    const byId=new Map(tasks.map(t=>[t.id,t]));
+    const people=active?.patients||Array.from(chosen,id=>byId.get(id)).filter(Boolean);
+    const event=byId.get(chosen.values().next().value)?.event_id;
+    const locked=!!active||creating;
+    const multipleEvents=new Set(tasks.map(t=>t.event_id)).size>1;
+    $('patientList').innerHTML=tasks.filter(t=>(t.patient_name+t.patient_code).toLowerCase().includes(q)).map(t=>{
+      const checked=chosen.has(t.id),other=event&&event!==t.event_id;
+      const disabled=locked||other||(t.is_shared&&t.status==='completed');
+      return `<button type="button" class="patient ${checked?'active':''}" role="checkbox" aria-checked="${checked}" ${disabled?'disabled':''} data-id="${api.esc(t.id)}"><span class="avatar" aria-hidden="true">${checked?'☑':'☐'}</span><span><b>${api.esc(t.patient_name)}</b><br><span class="pmeta">${api.esc(t.patient_code)} · ${t.status==='completed'?'已完成':'待完成'}${multipleEvents?' · '+api.esc(t.event_name):''}${other?'（不同活动）':''}</span></span></button>`;
+    }).join('')||'<p class="tiny">没有找到患者任务</p>';
+    $('chosen').innerHTML=people.length?`<strong>已选择 ${people.length} 名患者</strong> ${locked?'':'<button type="button" data-clear>清空</button>'}<br>`+
+      people.map(p=>`<button type="button" data-id="${api.esc(p.task_id||p.id)}" ${locked?'disabled':''}>${api.esc(labels([p]))}${locked?'':' ×'}</button>`).join(''):'请选择患者';
+    $('begin').disabled=!doctor||locked||(group?!$('groupRound').value:!chosen.size);
+    for(const id of ['center','clinic','doctor','patientMode','groupMode'])$(id).disabled=creating;
+  }
+  let doctorRequest=0;
+  async function selectDoctor(){
+    const request=++doctorRequest;
+    doctor=directory.doctors.find(d=>d.id===$('doctor').value)||null;
+    resetSelection();tasks=[];active=null;api.setToken('');
+    $('patientSearch').value='';
+    $('activity').textContent=doctor?'正在加载随访任务…':'请选择服务站和医生';
+    render();
+    if(doctor){
+      const result=await api.request('/staff/select/'+encodeURIComponent(doctor.id),{method:'POST'});
+      if(request!==doctorRequest)return;
+      api.setToken(result.access_token);
+      const [available,draft]=await Promise.all([api.request('/tasks'),api.request('/recordings/draft')]);
+      if(request!==doctorRequest)return;
+      tasks=available;
+      localStorage.setItem('followup_doctor',doctor.id);
+      if(draft)showResume(draft);
+    }
+    $('activity').textContent=doctor?`当前医生：${doctor.name}`:'请选择服务站和医生';render();
+  }
+  const centerOf=community=>community.name.includes('·')?community.name.split('·',1)[0]:'其他社区';
+  const centerNames=[...new Set(directory.communities.map(centerOf))];
+  async function selectCenter(restore=false){
+    const sites=directory.communities.filter(c=>centerOf(c)===$('center').value);
+    $('clinic').innerHTML='<option value="">请选择所属服务站</option>'+sites.map(c=>`<option value="${api.esc(c.id)}">${api.esc(c.name.includes('·')?c.name.slice(c.name.indexOf('·')+1):c.name)}</option>`).join('');
+    const saved=restore?localStorage.getItem('followup_clinic'):null;
+    $('clinic').value=sites.some(c=>c.id===saved)?saved:'';
+    await selectClinic();
+  }
+  async function selectClinic(){localStorage.setItem('followup_clinic',$('clinic').value);const doctors=directory.doctors.filter(d=>d.community_id===$('clinic').value);$('doctor').innerHTML='<option value="">请选择医生</option>'+doctors.map(d=>`<option value="${api.esc(d.id)}">${api.esc(d.name)}</option>`).join('');const saved=localStorage.getItem('followup_doctor');$('doctor').value=doctors.some(d=>d.id===saved)?saved:'';await selectDoctor()}
+  function showResume(draft){active=draft;mode=draft.kind;resetSelection(draft.task_ids);const same=draft.device_id===deviceId;$('resumeDescription').textContent=`${draft.kind==='group'?'第 '+draft.group_round+' 次团体活动':'患者随访 · '+labels(draft.patients)}，创建于 ${new Date(draft.created_at).toLocaleString('zh-CN')}。`+(same?'已上传片段保存在服务器，可继续录音。':'此草稿在另一设备创建，请回原设备处理。');$('resumeContinue').disabled=!same;$('resumeAbandon').disabled=!same;$('resumeOverlay').classList.add('show');render()}
+  async function hash(blob){const bytes=await crypto.subtle.digest('SHA-256',await blob.arrayBuffer());return [...new Uint8Array(bytes)].map(v=>v.toString(16).padStart(2,'0')).join('')}
+  async function syncAll(){
+    if(!active||!navigator.onLine)return;
+    if(syncPromise){const succeeded=await syncPromise;return succeeded&&(await localChunks(active.id)).length?syncAll():succeeded}
+    syncPromise=(async()=>{
+      try{let pending;while((pending=await localChunks(active.id)).length){for(const item of pending){await api.request(`/recordings/${active.id}/segments/${item.segment}/${item.index}`,{method:'PUT',headers:{'X-Content-SHA256':item.hash,'X-Device-ID':deviceId,'X-Audio-Mime':item.mime},body:item.blob});await dropChunk(item.key)}}const status=await api.request('/recordings/'+active.id);$('syncState').textContent=`已同步 ${status.chunks.length} 个片段到服务器`;$('reviewSync').textContent=$('syncState').textContent;return true}
+      catch(error){$('syncState').textContent='网络异常，片段保存在本机：'+error.message;$('reviewSync').textContent=$('syncState').textContent;return false}
+      finally{syncPromise=null}
+    })();
+    return syncPromise;
+  }
+  function identity(){const site=directory.communities.find(c=>c.id===$('clinic').value)?.name||'所属服务站';return mode==='group'?`${site} ｜ ${doctor?.name} ｜ 第 ${active?.group_round||$('groupRound').value} 次团体活动`:`${site} ｜ ${doctor?.name} ｜ ${labels(active.patients)}`}
+  async function startMic(){
+    if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder)throw Error('请使用 HTTPS 或 localhost，并允许麦克风');
+    stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    const mime=['audio/webm;codecs=opus','audio/mp4','audio/ogg;codecs=opus'].find(v=>MediaRecorder.isTypeSupported(v));
+    recorder=new MediaRecorder(stream,mime?{mimeType:mime}:undefined);
+    const segment=meta.nextSegment++;let index=0;const writes=[];saveMeta();
+    recorder.ondataavailable=event=>{if(!event.data.size)return;const number=index++;writes.push((async()=>{const item={key:`${active.id}:${segment}:${number}`,recordId:active.id,segment,index:number,mime:recorder.mimeType,blob:event.data,hash:await hash(event.data)};await saveChunk(item);await syncAll()})())};
+    recorder.onstop=async()=>{try{await Promise.all(writes);await syncAll()}catch(error){$('syncState').textContent=error.message}stream?.getTracks().forEach(track=>track.stop());stream=null;if(stopping){stopping=false;stage('review');$('reviewIdentity').textContent=identity();$('reviewTime').textContent=`累计录音：${format(meta.duration)}`}};
+    recorder.start(5000);started=Date.now();elapsedBase=meta.duration;
+    timer=setInterval(()=>{const seconds=elapsedBase+(recorder?.state==='recording'?Math.floor((Date.now()-started)/1000):0);$('clock').textContent=format(seconds);if(meta&&seconds>meta.duration){meta.duration=seconds;saveMeta()}if(seconds>=7200&&recorder?.state!=='inactive')$('finish').click()},1000);
+    $('recordIdentity').textContent=identity();$('recState').textContent='● 正在录音';$('orb').classList.add('recording');stage('recordPage');
+  }
+  async function create(){
+    if(!$('consentConfirmed').checked)return alert('请先确认已取得录音授权。');
+    if(creating||active)return;creating=true;render();
+    try{active=await api.request('/recordings/draft',{method:'POST',body:JSON.stringify({kind:mode,task_ids:mode==='patient'?[...chosen]:null,group_round:mode==='group'?Number($('groupRound').value):null,consent_confirmed:true,device_id:deviceId})});meta={recordId:active.id,mode,duration:0,nextSegment:0,wantFinish:false,note:''};saveMeta();await startMic();render()}
+    catch(error){alert('无法开始录音：'+error.message);if(active)showResume(active)}
+    finally{creating=false;render()}
+  }
+  async function submit(){
+    if(!active||!meta)return;meta.wantFinish=true;meta.note=$('notes').value.trim();saveMeta();$('submit').disabled=true;$('submit').textContent='正在同步并归档…';
+    try{await syncAll();if((await localChunks(active.id)).length)throw Error('还有片段仅在本机，请联网后重试');const status=await api.request('/recordings/'+active.id),expected={};for(const c of status.chunks)expected[c.segment]=Math.max(expected[c.segment]||0,c.index+1);await api.request(`/recordings/${active.id}/finish`,{method:'POST',headers:{'X-Device-ID':deviceId},body:JSON.stringify({expected,duration_seconds:Math.max(1,meta.duration),note:meta.note})});const id=active.id;localStorage.removeItem(pendingKey(id));meta=null;active=null;$('doneDetails').textContent=`记录编号 ${id} · 已上传并等待转录`;resetSelection();stage('done');render();
+      if(mode==='patient'){
+        const request=doctorRequest;
+        tasks=[];render();
+        try{
+          const available=await api.request('/tasks');
+          if(request===doctorRequest){tasks=available;render()}
+        }catch{alert('录音已归档，任务列表更新失败，请重新选择医生。')}
+      }}
+    catch(error){$('reviewSync').textContent='待同步：'+error.message}
+    finally{$('submit').disabled=false;$('submit').textContent='结束并归档'}
+  }
+  async function abandon(){if(!active||!confirm('确定放弃这条录音？已保存的片段也会删除。'))return;await api.request(`/recordings/${active.id}/abandon`,{method:'POST',headers:{'X-Device-ID':deviceId}});if(recorder&&recorder.state!=='inactive'){recorder.onstop=null;recorder.ondataavailable=null;recorder.stop()}stream?.getTracks().forEach(t=>t.stop());clearInterval(timer);for(const item of await localChunks(active.id))await dropChunk(item.key);localStorage.removeItem(pendingKey(active.id));active=null;resetSelection();meta=null;recorder=null;$('resumeOverlay').classList.remove('show');stage('selection');render()}
+  $('center').innerHTML='<option value="">请选择卫生服务中心</option>'+centerNames.map(name=>`<option value="${api.esc(name)}">${api.esc(name==='演示'?'演示社区':name)}</option>`).join('');
+  const savedSite=directory.communities.find(c=>c.id===localStorage.getItem('followup_clinic'));
+  $('center').value=savedSite?centerOf(savedSite):'';
+  $('center').onchange=()=>selectCenter().catch(e=>alert(e.message));$('clinic').onchange=()=>selectClinic().catch(e=>alert(e.message));$('doctor').onchange=()=>selectDoctor().catch(e=>alert(e.message));
+  $('patientMode').onclick=()=>{if(active)return showResume(active);mode='patient';$('consentConfirmed').checked=false;render()};$('groupMode').onclick=()=>{if(active)return showResume(active);mode='group';$('consentConfirmed').checked=false;render()};
+  $('groupRound').onchange=render;$('patientSearch').oninput=render;$('patientList').onclick=e=>{const b=e.target.closest('[data-id]');if(b)togglePatient(b.dataset.id)};$('begin').onclick=create;
+  $('chosen').onclick=e=>{
+    if(active||creating)return;
+    if(e.target.closest('[data-clear]')){resetSelection();render();return}
+    const b=e.target.closest('[data-id]');if(b)togglePatient(b.dataset.id);
+  };
+  $('pause').onclick=()=>{if(!recorder)return;if(recorder.state==='recording'){elapsedBase+=Math.floor((Date.now()-started)/1000);recorder.pause();$('pause').textContent='▶ 继续';$('recState').textContent='已暂停';$('orb').classList.remove('recording')}else if(recorder.state==='paused'){recorder.resume();started=Date.now();$('pause').textContent='Ⅱ 暂停';$('recState').textContent='● 正在录音';$('orb').classList.add('recording')}};
+  $('finish').onclick=()=>{if(!recorder||recorder.state==='inactive')return;meta.duration=elapsedBase+(recorder.state==='recording'?Math.floor((Date.now()-started)/1000):0);saveMeta();stopping=true;clearInterval(timer);recorder.stop()};
+  $('cancel').onclick=()=>abandon().catch(e=>alert(e.message));$('submit').onclick=submit;$('redo').onclick=()=>{meta.wantFinish=false;saveMeta();startMic().catch(e=>alert(e.message))};
+  $('home').onclick=()=>{resetSelection();$('consentConfirmed').checked=false;$('notes').value='';stage('selection');render()};
+  $('resumeContinue').onclick=async()=>{$('resumeOverlay').classList.remove('show');meta=oldMeta(active.id);if(!meta||meta.recordId!==active.id)meta={recordId:active.id,mode:active.kind,duration:0,nextSegment:0,wantFinish:false,note:''};const cached=await localChunks(active.id);meta.nextSegment=Math.max(meta.nextSegment,...active.chunks.map(c=>c.segment+1),...cached.map(c=>c.segment+1),0);saveMeta();if(meta.wantFinish){$('notes').value=meta.note||'';stage('review');$('reviewIdentity').textContent=identity();$('reviewTime').textContent='累计录音：'+format(meta.duration);await submit()}else await startMic().catch(e=>alert(e.message))};
+  $('resumeLater').onclick=()=>{$('resumeOverlay').classList.remove('show');stage('selection');render()};$('resumeAbandon').onclick=()=>abandon().catch(e=>alert(e.message));
+  window.addEventListener('online',()=>syncAll().then(()=>{if(meta?.wantFinish)submit()}));
+  document.addEventListener('visibilitychange',()=>{if(document.hidden&&recorder?.state==='recording')recorder.requestData()});
+  if(!window.isSecureContext&&location.hostname!=='localhost'){$('secureNotice').textContent='录音需要 HTTPS 或本机 localhost';$('secureNotice').classList.remove('hidden')}
+  await selectCenter(true);render();stage('selection');
+})().catch(error=>{document.getElementById('activity').textContent='加载失败：'+error.message});

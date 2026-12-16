@@ -142,7 +142,8 @@ community-followup/
 | `patients`           | `id, community_id, patient_code, name`                       | 患者档案     |
 | `events`             | `id, name, starts_at, ends_at`                               | 30 多轮活动  |
 | `followup_tasks`     | `id, event_id, patient_id, assigned_user_id, status`         | 每轮计划随访 |
-| `followup_records`   | `id, task_id, staff_id, audio_key, upload_status, duration_seconds` | 实际录音     |
+| `followup_records`   | `id, kind, staff_id, audio_key, upload_status, duration_seconds` | 每次录音一条记录 |
+| `followup_record_tasks` | `record_id, task_id, sort_order` | 录音与患者任务的唯一关联来源。患者随访按选择顺序关联一至多个任务，团体活动无关联行 |
 | `transcription_jobs` | `id, record_id, status, attempts, lease_until`               | 转录队列     |
 | `transcripts`        | `id, record_id, full_text, segments, model_version`          | 转录结果     |
 

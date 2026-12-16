@@ -1,41 +1,55 @@
 import re
 import csv
 import io
+import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 from fastapi import FastAPI, Depends, HTTPException, Header, UploadFile, File, Form
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select, func
+from sqlalchemy import select, func, or_, and_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .security import db_session, current_user, admin, verify_password, token_for, hash_password
-from .models import User, Community, Patient, Event, Task, Record, Job, Transcript, Audit, now
+from .models import User, Community, Patient, Event, Task, Record, RecordTask, Job, Transcript, Audit, now
 from .storage import LocalStorage
+from .participants import link_tasks, rosters, matching_participant, can_read, first_task_id
 
 app = FastAPI(title="社区随访录音与转录系统", version="1.0")
+from .recordings import router as recording_router
+app.include_router(recording_router)
 
 def audit(db, user, action, target=None):
     db.add(Audit(user_id=user.id if user else None, action=action, target_id=target))
 
 def allowed(db, user, record):
-    task = db.get(Task, record.task_id)
-    patient = db.get(Patient, task.patient_id)
-    if user.role != "admin" and (patient.community_id != user.community_id or task.assigned_user_id != user.id):
+    if record.kind != "patient":
+        raise HTTPException(404, "随访记录不存在")
+    if user.role != "admin" and not db.scalar(select(Record.id).where(Record.id == record.id, can_read(user))):
         raise HTTPException(403, "无权访问此记录")
-    return task, patient
+
+def single_upload_task(db, user, record):
+    allowed(db, user, record)
+    ids = db.scalars(select(RecordTask.task_id).where(RecordTask.record_id == record.id).limit(2)).all()
+    if record.device_id or record.draft_state != "finalized" or len(ids) != 1:
+        raise HTTPException(409, "请通过分片录音流程提交")
+    return db.get(Task, ids[0])
 
 def task_data(db, task):
     patient = db.get(Patient, task.patient_id)
     community = db.get(Community, patient.community_id)
     event = db.get(Event, task.event_id)
     user = db.get(User, task.assigned_user_id) if task.assigned_user_id else None
-    return {"id": task.id, "event_id": event.id, "event_name": event.name, "community_id": community.id, "community_name": community.name, "patient_id": patient.id, "patient_code": patient.patient_code, "patient_name": patient.name, "sex": patient.sex, "age": patient.age, "assigned_user_id": task.assigned_user_id, "doctor_name": user.display_name if user else "未分配", "status": task.status, "effective_record_id": task.effective_record_id}
+    return {"id": task.id, "event_id": event.id, "event_name": event.name, "community_id": community.id, "community_name": community.name, "patient_id": patient.id, "patient_code": patient.patient_code, "patient_name": patient.name, "sex": patient.sex, "age": patient.age, "assigned_user_id": task.assigned_user_id, "is_shared": task.is_shared, "doctor_name": user.display_name if user else "站内医生共享" if task.is_shared else "未分配", "status": task.status, "effective_record_id": task.effective_record_id}
 
 def record_data(db, record):
-    task = db.get(Task, record.task_id)
+    roster = rosters(db, [record.id])[record.id]
+    if not roster["task_ids"]:
+        raise HTTPException(409, "随访记录缺少患者任务")
+    task = db.get(Task, roster["task_ids"][0])
     job = db.scalar(select(Job).where(Job.record_id == record.id).order_by(Job.created_at.desc()))
     data = task_data(db, task)
+    data.update(roster)
     data.update({"id": record.id, "task_id": task.id, "staff_id": record.staff_id, "created_at": record.created_at, "completed_at": record.completed_at, "upload_status": record.upload_status, "duration_seconds": record.duration_seconds, "note": record.note, "audio_sha256": record.audio_sha256, "audio_bytes": record.audio_bytes, "transcription_status": job.status if job else "not_started", "transcription_error": job.last_error if job else None})
     return data
 
@@ -60,7 +74,7 @@ class NewStaff(BaseModel):
     community_id: str
     username: str = Field(min_length=3, max_length=80, pattern=r"^[A-Za-z0-9_.-]+$")
     display_name: str = Field(min_length=1, max_length=80)
-    password: str = Field(min_length=12, max_length=128)
+    password: str | None = Field(default=None, min_length=12, max_length=128)
 
 class NewPatient(BaseModel):
     community_id: str
@@ -75,10 +89,23 @@ def health(): return {"status": "ok"}
 @app.post("/api/v1/auth/login")
 def login(body: Login, db: Session = Depends(db_session)):
     user = db.scalar(select(User).where(User.username == body.username))
-    if not user or not verify_password(body.password, user.password_hash):
+    if not user or user.role != "admin" or not verify_password(body.password, user.password_hash):
         raise HTTPException(401, "账号或密码错误")
     audit(db, user, "login")
     db.commit()
+    return {"access_token": token_for(user), "token_type": "bearer"}
+
+@app.get("/api/v1/staff/directory")
+def staff_directory(db: Session = Depends(db_session)):
+    communities = db.scalars(select(Community).order_by(Community.code)).all()
+    staff = db.scalars(select(User).where(User.role == "staff").order_by(User.display_name, User.username)).all()
+    return {"communities": [{"id": c.id, "name": c.name} for c in communities],
+            "doctors": [{"id": u.id, "community_id": u.community_id, "name": u.display_name, "username": u.username} for u in staff]}
+
+@app.post("/api/v1/staff/select/{user_id}")
+def select_staff(user_id: str, db: Session = Depends(db_session)):
+    user = db.get(User, user_id)
+    if not user or user.role != "staff": raise HTTPException(404, "医护人员不存在")
     return {"access_token": token_for(user), "token_type": "bearer"}
 
 @app.get("/api/v1/me")
@@ -118,7 +145,7 @@ def create_staff(body: NewStaff, db: Session = Depends(db_session), user: User =
     if not db.get(Community, body.community_id): raise HTTPException(404, "社区不存在")
     if not body.display_name.strip(): raise HTTPException(422, "医护姓名不能为空")
     if db.scalar(select(User).where(User.username == body.username)): raise HTTPException(409, "账号已存在")
-    staff = User(community_id=body.community_id, username=body.username, display_name=body.display_name.strip(), role="staff", password_hash=hash_password(body.password))
+    staff = User(community_id=body.community_id, username=body.username, display_name=body.display_name.strip(), role="staff", password_hash=hash_password(body.password or secrets.token_urlsafe(32)))
     db.add(staff)
     try:
         db.flush(); audit(db, user, "create_staff", staff.id); db.commit()
@@ -149,13 +176,16 @@ def create_patient(body: NewPatient, db: Session = Depends(db_session), user: Us
 @app.get("/api/v1/tasks")
 def tasks(event_id: str | None = None, community_id: str | None = None, assigned_user_id: str | None = None, status: str | None = None, db: Session = Depends(db_session), user: User = Depends(current_user)):
     q = select(Task, Patient, Community, Event, User).join(Patient, Patient.id == Task.patient_id).join(Community, Community.id == Patient.community_id).join(Event, Event.id == Task.event_id).outerjoin(User, User.id == Task.assigned_user_id)
-    if user.role != "admin": q = q.where(Patient.community_id == user.community_id, Task.assigned_user_id == user.id)
+    if user.role != "admin":
+        q = q.where(Patient.community_id == user.community_id,
+                    or_(Task.assigned_user_id == user.id,
+                        and_(Task.is_shared.is_(True), Task.status != "completed")))
     else:
         if community_id: q = q.where(Patient.community_id == community_id)
         if assigned_user_id: q = q.where(Task.assigned_user_id == assigned_user_id)
     if event_id: q = q.where(Task.event_id == event_id)
     if status: q = q.where(Task.status == status)
-    return [{"id": t.id, "event_id": e.id, "event_name": e.name, "community_id": c.id, "community_name": c.name, "patient_id": p.id, "patient_code": p.patient_code, "patient_name": p.name, "sex": p.sex, "age": p.age, "assigned_user_id": t.assigned_user_id, "doctor_name": doctor.display_name if doctor else "未分配", "status": t.status, "effective_record_id": t.effective_record_id} for t, p, c, e, doctor in db.execute(q.order_by(Patient.patient_code).limit(50000)).all()]
+    return [{"id": t.id, "event_id": e.id, "event_name": e.name, "community_id": c.id, "community_name": c.name, "patient_id": p.id, "patient_code": p.patient_code, "patient_name": p.name, "sex": p.sex, "age": p.age, "assigned_user_id": t.assigned_user_id, "is_shared": t.is_shared, "doctor_name": doctor.display_name if doctor else "站内医生共享" if t.is_shared else "未分配", "status": t.status, "effective_record_id": t.effective_record_id} for t, p, c, e, doctor in db.execute(q.order_by(Patient.patient_code).limit(50000)).all()]
 
 @app.post("/api/v1/tasks/import")
 async def import_tasks(event_id: str = Form(...), file: UploadFile = File(...), db: Session = Depends(db_session), user: User = Depends(admin)):
@@ -226,21 +256,26 @@ def create_followup(body: CreateRecord, idempotency_key: str | None = Header(def
     task = db.get(Task, body.task_id)
     if not task: raise HTTPException(404, "任务不存在")
     patient = db.get(Patient, task.patient_id)
-    if user.role != "admin" and (patient.community_id != user.community_id or task.assigned_user_id != user.id): raise HTTPException(403, "无权创建此记录")
+    if user.role != "admin" and (patient.community_id != user.community_id or
+                                    (task.assigned_user_id != user.id and not task.is_shared)):
+        raise HTTPException(403, "无权创建此记录")
     if idempotency_key:
         old = db.scalar(select(Record).where(Record.idempotency_key == idempotency_key))
         if old:
-            if old.task_id != task.id or old.staff_id != user.id: raise HTTPException(409, "幂等键已用于其他记录")
+            if old.staff_id != user.id or rosters(db, [old.id])[old.id]["task_ids"] != [task.id]: raise HTTPException(409, "幂等键已用于其他记录")
             return record_data(db, old)
-    record = Record(task_id=task.id, staff_id=user.id, created_by=user.id, consent_recorded_at=now(), idempotency_key=idempotency_key)
-    db.add(record); db.flush(); audit(db, user, "create_followup", record.id); db.commit()
+    if task.is_shared and task.status == "completed": raise HTTPException(409, "该患者已完成本轮随访，请刷新任务列表")
+    record = Record(staff_id=user.id, created_by=user.id, consent_recorded_at=now(), idempotency_key=idempotency_key)
+    db.add(record); db.flush(); link_tasks(db, record, [task.id]); audit(db, user, "create_followup", record.id); db.commit()
     return record_data(db, record)
 
 @app.post("/api/v1/followups/{record_id}/audio")
 async def upload_audio(record_id: str, file: UploadFile = File(...), x_content_sha256: str = Header(...), db: Session = Depends(db_session), user: User = Depends(current_user)):
     record = db.get(Record, record_id)
     if not record: raise HTTPException(404, "记录不存在")
-    allowed(db, user, record)
+    task = single_upload_task(db, user, record)
+    if task.is_shared and task.status == "completed" and task.effective_record_id != record.id:
+        raise HTTPException(409, "该患者已由其他医生完成本轮随访，请刷新任务列表")
     if not re.fullmatch(r"[0-9a-fA-F]{64}", x_content_sha256): raise HTTPException(422, "SHA-256 格式错误")
     if record.upload_status == "uploaded":
         if record.audio_sha256 == x_content_sha256.lower(): return record_data(db, record)
@@ -256,27 +291,34 @@ async def upload_audio(record_id: str, file: UploadFile = File(...), x_content_s
 
 @app.post("/api/v1/followups/{record_id}/finalize")
 def finalize(record_id: str, body: Finalize, db: Session = Depends(db_session), user: User = Depends(current_user)):
-    record = db.get(Record, record_id)
+    record = db.scalar(select(Record).where(Record.id == record_id)
+                       .with_for_update().execution_options(populate_existing=True))
     if not record: raise HTTPException(404, "记录不存在")
-    task, _ = allowed(db, user, record)
+    task = single_upload_task(db, user, record)
+    task = db.scalar(select(Task).where(Task.id == task.id).with_for_update().execution_options(populate_existing=True))
     if record.upload_status != "uploaded": raise HTTPException(409, "录音尚未上传")
     if record.completed_at: return record_data(db, record)
+    if task.is_shared and task.status == "completed":
+        raise HTTPException(409, "该患者已由其他医生完成本轮随访，请刷新任务列表")
     record.completed_at = now(); record.duration_seconds = body.duration_seconds; record.note = body.note
+    if task.is_shared: task.assigned_user_id = record.staff_id
     task.status = "completed"; task.effective_record_id = record.id
     db.add(Job(record_id=record.id, status="queued")); audit(db, user, "finalize", record.id); db.commit()
     return record_data(db, record)
 
 @app.get("/api/v1/followups")
 def followups(event_id: str | None = None, community_id: str | None = None, status: str | None = None, search: str = "", page: int = 1, page_size: int = 50, db: Session = Depends(db_session), user: User = Depends(current_user)):
-    q = select(Record, Task, Patient, Community, Event, User).join(Task, Record.task_id == Task.id).join(Patient, Task.patient_id == Patient.id).join(Community, Patient.community_id == Community.id).join(Event, Task.event_id == Event.id).outerjoin(User, Task.assigned_user_id == User.id)
-    if user.role != "admin": q = q.where(Patient.community_id == user.community_id, Task.assigned_user_id == user.id)
+    q = select(Record, Task, Patient, Community, Event, User).select_from(Record).join(Task, Task.id == first_task_id()).join(Patient, Task.patient_id == Patient.id).join(Community, Patient.community_id == Community.id).join(Event, Task.event_id == Event.id).outerjoin(User, Task.assigned_user_id == User.id)
+    if user.role != "admin":
+        q = q.where(can_read(user))
     elif community_id: q = q.where(Patient.community_id == community_id)
     if event_id: q = q.where(Task.event_id == event_id)
     if status: q = q.where(Record.upload_status == status)
-    if search: q = q.where((Patient.name.contains(search)) | (Patient.patient_code.contains(search)))
+    if search: q = q.where(matching_participant(Patient.name.icontains(search, autoescape=True) | Patient.patient_code.icontains(search, autoescape=True)))
     count = db.scalar(select(func.count()).select_from(q.subquery()))
-    rows = db.execute(q.order_by(Record.created_at.desc()).offset((max(page,1)-1)*min(page_size,100)).limit(min(page_size,100))).all()
+    rows = db.execute(q.order_by(Record.created_at.desc(), Record.id).offset((max(page,1)-1)*min(page_size,100)).limit(min(page_size,100))).all()
     ids = [r.id for r, *_ in rows]
+    members = rosters(db, ids)
     jobs = {}
     if ids:
         for job in db.scalars(select(Job).where(Job.record_id.in_(ids)).order_by(Job.created_at)):
@@ -284,7 +326,7 @@ def followups(event_id: str | None = None, community_id: str | None = None, stat
     items = []
     for r, t, p, c, e, doctor in rows:
         job = jobs.get(r.id)
-        items.append({"id": r.id, "task_id": t.id, "event_id": e.id, "event_name": e.name, "community_id": c.id, "community_name": c.name, "patient_id": p.id, "patient_code": p.patient_code, "patient_name": p.name, "sex": p.sex, "age": p.age, "assigned_user_id": t.assigned_user_id, "doctor_name": doctor.display_name if doctor else "未分配", "staff_id": r.staff_id, "created_at": r.created_at, "completed_at": r.completed_at, "upload_status": r.upload_status, "duration_seconds": r.duration_seconds, "note": r.note, "audio_sha256": r.audio_sha256, "audio_bytes": r.audio_bytes, "transcription_status": job.status if job else "not_started", "transcription_error": job.last_error if job else None})
+        items.append({**members[r.id], "id": r.id, "task_id": t.id, "event_id": e.id, "event_name": e.name, "community_id": c.id, "community_name": c.name, "patient_id": p.id, "patient_code": p.patient_code, "patient_name": p.name, "sex": p.sex, "age": p.age, "assigned_user_id": t.assigned_user_id, "doctor_name": doctor.display_name if doctor else "未分配", "staff_id": r.staff_id, "created_at": r.created_at, "completed_at": r.completed_at, "upload_status": r.upload_status, "duration_seconds": r.duration_seconds, "note": r.note, "audio_sha256": r.audio_sha256, "audio_bytes": r.audio_bytes, "transcription_status": job.status if job else "not_started", "transcription_error": job.last_error if job else None})
     return {"total": count, "items": items}
 
 @app.get("/api/v1/followups/export")
@@ -293,21 +335,30 @@ def export_followups(event_id: str | None = None, community_id: str | None = Non
         text = str(value if value is not None else "")
         return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
     latest = select(Transcript.record_id, func.max(Transcript.version).label("version")).group_by(Transcript.record_id).subquery()
-    q = select(Record, Task, Patient, Community, Event, User, Transcript).join(Task, Record.task_id == Task.id).join(Patient, Task.patient_id == Patient.id).join(Community, Patient.community_id == Community.id).join(Event, Task.event_id == Event.id).outerjoin(User, Task.assigned_user_id == User.id).outerjoin(latest, latest.c.record_id == Record.id).outerjoin(Transcript, (Transcript.record_id == latest.c.record_id) & (Transcript.version == latest.c.version))
+    q = select(Record, Task, Patient, Community, Event, User, Transcript).select_from(Record).join(Task, Task.id == first_task_id()).join(Patient, Task.patient_id == Patient.id).join(Community, Patient.community_id == Community.id).join(Event, Task.event_id == Event.id).outerjoin(User, Task.assigned_user_id == User.id).outerjoin(latest, latest.c.record_id == Record.id).outerjoin(Transcript, (Transcript.record_id == latest.c.record_id) & (Transcript.version == latest.c.version))
     if event_id: q = q.where(Event.id == event_id)
     if community_id: q = q.where(Community.id == community_id)
-    if assigned_user_id: q = q.where(Task.assigned_user_id == assigned_user_id)
-    if status: q = q.where(Task.status == status)
-    if search: q = q.where((Patient.name.contains(search)) | (Patient.patient_code.contains(search)) | (Community.name.contains(search)) | (User.display_name.contains(search)))
+    filters = []
+    if assigned_user_id: filters.append(Task.assigned_user_id == assigned_user_id)
+    if status: filters.append(Task.status == status)
+    if search:
+        filters.append(or_(*(field.icontains(search, autoescape=True) for field in
+                             (Patient.name, Patient.patient_code, Community.name, User.display_name))))
+    q = q.where(matching_participant(*filters))
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["记录编号", "活动", "社区", "医生", "患者编号", "患者", "完成时间", "录音时长(秒)", "上传状态", "转录状态", "转录全文", "备注"])
+    writer.writerow(["记录编号", "活动", "社区", "医生", "随访类型", "患者人数", "患者编号", "患者姓名", "完成时间", "录音时长(秒)", "上传状态", "转录状态", "转录全文", "备注"])
     jobs = {}
     for job in db.scalars(select(Job).order_by(Job.created_at)):
         jobs[job.record_id] = job
-    for record, task, patient, community, event, doctor, transcript in db.execute(q.order_by(Record.created_at.desc())):
+    rows = db.execute(q.order_by(Record.created_at.desc(), Record.id)).all()
+    members = rosters(db, [row[0].id for row in rows])
+    for record, task, patient, community, event, doctor, transcript in rows:
+        patients = members[record.id]["patients"]
+        names = "、".join(p["patient_name"] for p in patients)
+        codes = "、".join(p["patient_code"] for p in patients)
         job = jobs.get(record.id)
-        writer.writerow([csv_safe(value) for value in [record.id, event.name, community.name, doctor.display_name if doctor else "", patient.patient_code, patient.name, record.completed_at.isoformat() if record.completed_at else "", record.duration_seconds or "", record.upload_status, job.status if job else "not_started", transcript.full_text if transcript else "", record.note or ""]])
+        writer.writerow([csv_safe(value) for value in [record.id, event.name, community.name, doctor.display_name if doctor else "", "多人随访" if len(patients)>1 else "单人随访", len(patients), codes, names, record.completed_at.isoformat() if record.completed_at else "", record.duration_seconds or "", record.upload_status, job.status if job else "not_started", transcript.full_text if transcript else "", record.note or ""]])
     audit(db, user, "export_followups"); db.commit()
     return Response("\ufeff" + output.getvalue(), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": "attachment; filename=followups.csv"})
 

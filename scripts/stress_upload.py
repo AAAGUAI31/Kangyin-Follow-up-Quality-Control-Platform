@@ -29,7 +29,7 @@ def submit(task, token, audio, digest):
     return record_id
 
 def main():
-    token = login("admin", os.environ["ADMIN_PASSWORD"])
+    token = login("aaaguai", os.environ["ADMIN_PASSWORD"])
     status, tasks = call("GET", "/tasks", token)
     assert status == 200 and len(tasks) >= 115
     audio = wav_bytes(); digest = hashlib.sha256(audio).hexdigest()

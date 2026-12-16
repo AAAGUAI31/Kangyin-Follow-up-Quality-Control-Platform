@@ -5,3 +5,29 @@ __pycache__/
 *.pyc
 .venv/
 
+# Local settings, deployment notes and private keys
+.env.*
+!.env.example
+README.local.md
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Registry inputs, exports, recordings and database snapshots
+/source_data_old/
+/source_data/
+/backups/
+/exports/
+*.xlsx
+*.xls
+*.csv
+*.dump
+*.sql.gz
+*.sqlite*
+*.wav
+*.mp3
+*.mp4
+*.webm
+*.ogg
+*.m4a

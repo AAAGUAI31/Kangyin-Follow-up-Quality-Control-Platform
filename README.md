@@ -1,38 +1,115 @@
-# 社区随访录音与转录系统
+# 康音留痕 | Kangyin Follow-up Quality Control Platform
 
-第一阶段本地闭环：医护登录、任务录音与上传、PostgreSQL 排队转录、管理端查询播放和 CSV 导出。演示数据均为虚构数据。`ASR_BACKEND=mock` 用于本地流程验证，切换至 `funasr` 后由独立 Worker 推理。
+[中文](#中文) · [English](#english) · [本地试用 / Quick start](#quick-start)
 
-## 启动
+康音留痕（Kangyin FQC）帮助社区医护人员记录随访，并让质控人员按患者查找录音、复核转录和跟踪任务完成情况。
 
-1. 复制 `.env.example` 为 `.env`，修改所有密码和 `SECRET_KEY`（至少 32 字符），保持 `POSTGRES_PASSWORD` 与 `DATABASE_URL` 中的密码一致。若 PyPI 无法访问，可在 `.env` 设置可用的 `PIP_INDEX_URL`。
-2. 启动 Docker Desktop，运行 `docker compose --env-file .env -f infrastructure/compose.yaml up --build -d`。
-3. 运行 `docker compose --env-file .env -f infrastructure/compose.yaml exec api python /scripts/seed_demo.py` 导入演示数据。脚本导入 30 个社区及每社区 16 个虚构患者和任务。演示管理员 `admin`，医护账户 `staff01` 至 `staff30`，密码取自 `.env`。
-4. 打开 `http://localhost:8080/staff/` 或 `http://localhost:8080/admin/`。若 8080 已被占用，在 `.env` 设置 `HTTP_PORT=8081`，然后改用 8081 访问。
+Kangyin FQC helps community care teams record follow-up visits. Reviewers can find a recording by patient, check the transcript against the audio, and track completion across care sites.
 
-管理员可在“活动与任务配置”中新建活动、创建社区医护账号，并下载模板导入任务 CSV。每行需要 `community_code,patient_code,patient_name,doctor_username`，可选 `sex,age`。单次最多 1000 行；新患者会建立档案，重复导入同一活动的任务会跳过，错误行会使整批回滚。演示环境中的 30 个社区代码和 `staff01` 至 `staff30` 账号由种子脚本创建。
+## 中文
 
-可运行 `docker compose --env-file .env -f infrastructure/compose.yaml exec -T -e SMOKE_BASE_URL=http://localhost:8000/api/v1 api python /scripts/smoke_test.py`，用合成 WAV 验证登录、权限隔离、幂等上传、转录和导出。脚本使用容器中的虚构账户密码。若提供 `SMOKE_AUDIO_FILE=/scripts/某个合成语音.wav`，还会校验非空转录文本。
+### 一次随访，多名患者
 
-`docker compose --env-file .env -f infrastructure/compose.yaml exec -T -e SMOKE_BASE_URL=http://localhost:8000/api/v1 api python /scripts/test_task_management.py` 验证活动、医护账号和原子 CSV 导入，结束时清除测试档案。
+一次随访如果有三位患者参加，医生只需要录音一次。归档后，系统完成三项患者任务，保存一份录音，提交一次转录。质控人员用任一患者的姓名或编号都能找到这条记录。CSV 按录音导出一行，姓名与编号按勾选顺序一一对应。所有参与者共用同一份转录全文，系统不区分说话人。
 
-若本机已有 FunASR HTTP 服务，在 `.env` 中设置 `ASR_BACKEND=server`、`ASR_MODEL=sensevoice` 和 `ASR_SERVER_URL=http://host.docker.internal:10095/v1/audio/transcriptions`；该接口返回的秒级时间戳会转换为数据库中的毫秒。若需要在 Worker 容器里运行 FunASR Python SDK，可叠加 `-f infrastructure/compose.cpu.yaml` 并设置 `ASR_BACKEND=funasr`；该镜像需要额外下载模型和依赖。
+| 工作场景 | 操作与结果 |
+| --- | --- |
+| 患者随访 | 选择服务站和医生，在同一活动中搜索并勾选一名或多名患者，核对名单并确认所有人同意录音。 |
+| 团体活动 | 在“我们一起玩儿”中选择第 1～5 次活动。同一序号可录多场，每场独立归档，不登记患者名单。 |
+| 中断恢复 | 录音片段先缓存在浏览器，再逐片上传。网络恢复后继续同步。使用原设备、原浏览器和同一医生身份恢复草稿。 |
+| 质控复核 | 按院区、医生、活动或任务状态筛选，查看完整名单、回放录音、核对转录版本并导出 CSV。 |
 
-## 服务器部署
+每位医生同时只能保留一条未完成的草稿。每次录音最长两小时。关闭页面可能丢失最后几秒，清除浏览器数据会删除未上传的片段。结束时请等待同步完成并确认归档。
 
-GPU 主机验证驱动和容器 GPU 后，使用 `-f infrastructure/compose.yaml -f infrastructure/compose.gpu.yaml -f infrastructure/compose.prod.yaml` 启动，设置 `ASR_BACKEND=funasr`、`ASR_DEVICE=cuda`。生产覆盖文件启用只读容器文件系统、权限和资源限制；内存限制可由环境变量调整。在切换前验证模型在现有 FunASR 环境中的实际兼容性。Nginx 仅绑定本机 8080，Cloudflare Named Tunnel 可指向它。正式患者数据前，需完成机构授权、权限测试、独立加密备份和恢复演练。不要直接复用演示密码。
+> **访问控制**　当前医护端通过选择医生进入工作台，没有独立的医生身份验证。使用真实资料前，请在页面和 API 前配置身份验证与访问限制，并落实录音授权、数据保留和备份措施。匿名隧道只适合虚构数据演示。
 
-在目标主机先设置与驱动兼容且实际存在的 `CUDA_PROBE_IMAGE`，运行 `scripts/server_preflight.sh` 检查 NVIDIA、Docker GPU 可见性和生产 Compose 配置。这个脚本不部署应用，也不验证 GPU 转录质量；部署后仍需用合成语音完成 M5 验收。
+## English
 
-正式主机可在 `.env` 设置 `DATA_ROOT=/srv/followup-data` 等仓库外的持久化目录；默认仍使用仓库下的 `data/`。Linux 备份脚本使用 `AUDIO_SOURCE` 指向该目录下的 `audio/`，并将 `BACKUP_ROOT` 指向独立加密备份盘。
+### One recording for a shared visit
 
-`infrastructure/cloudflared.example.yml` 展示正式 hostname 指向本机 Nginx 的规则。将该规则合并进服务器上已有的 Named Tunnel 配置，并保留其他业务规则及末尾的 404 规则；不要直接覆盖现有 Tunnel。正式域名和机构授权确认后，再做 20/50/100 MB 上传、长期连接和多设备测试。
+When three patients attend a visit together, the clinician records the conversation once. Archiving completes three patient tasks and queues one recording for transcription. Reviewers can search for any participant by name or ID. The CSV contains one row per recording, with names and IDs in selection order. All participants share the full transcript. The system does not identify individual speakers.
 
-## 备份
+| Workflow | What happens |
+| --- | --- |
+| Patient follow-up | Select a site and clinician, choose one or more patients from the same event, review the roster, and confirm that everyone has consented. |
+| Group activity | Choose a round from 1 to 5. Each session has its own recording without a patient roster. A round can have multiple sessions. |
+| Interrupted recording | The browser buffers chunks locally and resumes uploads when connectivity returns. Reopen the draft with the same device, browser profile, and clinician. |
+| Quality review | Filter by site, clinician, event, or task status. Review the full roster, play the audio, compare transcript versions, and export CSV. |
 
-`infrastructure/backup/backup.ps1 -Destination <独立备份盘目录>` 导出数据库、音频副本、代码版本和 SHA-256 清单。在一台干净的主机上启动数据库后，运行 `infrastructure/backup/restore.ps1 -Dump <dump文件> -AudioZip <音频zip> -Checksums <校验CSV>`，再登录管理端播放抽样录音并检查转录。恢复脚本先校验文件哈希，再清理目标数据库中的已有表，因此只能用于空白演练环境。定期运行 `docker compose --env-file .env -f infrastructure/compose.yaml exec api python /scripts/verify_storage.py` 可检查丢失、哈希不符和孤儿音频。
+Each clinician can have one open draft. Sessions can last up to two hours. Closing the page may lose the last few seconds, and clearing site data removes unsent audio. Wait for synchronization and archive confirmation before leaving.
 
-Linux 正式主机可将 `BACKUP_ROOT` 设为独立加密备份盘的绝对路径，运行 `infrastructure/backup/backup.sh`；脚本每天导出数据库，音频使用硬链接快照复用未变化文件，并逐文件生成及验证 SHA-256。`infrastructure/backup/followup-backup.service.example` 和 `.timer.example` 是每日 02:00 运行的 systemd 模板，部署时需按实际仓库位置修改 `ExecStart` 并配置 `/etc/followup-backup.conf`。异地副本仍需按机构批准的渠道另行配置。
+> **Access control**　Selecting a clinician opens the staff workspace without individual authentication. Protect both the UI and API with authenticated access before using real records. Establish consent, retention, and backup procedures. Use anonymous tunnels only with fictional data.
 
-## 本机验收记录（2026-11-16）
+## Quick start
 
-本机演示栈在 8081 端口运行，复用已有 FunASR SenseVoice 容器。合成语音完成了登录、权限隔离、哈希校验与重传、授权播放、转录全文保存、重新转录版本和 CSV 导出。Mock Worker 下的 5、10、20、30、50 并发上传均成功，600 条 PostgreSQL 队列任务全部完成。隔离数据库恢复演练恢复了任务、录音记录和转录，并逐条核对音频 SHA-256。上述测试使用虚构账户与合成音频；尚未在 4090 主机、Cloudflare Tunnel 或真实多设备网络完成验收。
+### 1. 配置环境 / Configure the environment
+
+安装 Docker 和 Docker Compose v2。以下命令适用于新建的本地演示环境。
+
+Install Docker and Docker Compose v2. Run these commands in a fresh local demo environment.
+
+```sh
+git clone https://github.com/AAAGUAI31/Kangyin-Follow-up-Quality-Control-Platform.git
+cd Kangyin-Follow-up-Quality-Control-Platform
+cp .env.example .env
+```
+
+Windows PowerShell 用户可将最后一行换为 `Copy-Item .env.example .env`。
+
+In Windows PowerShell, replace the last line with `Copy-Item .env.example .env`.
+
+编辑 `.env`，替换所有示例密码。`POSTGRES_PASSWORD` 须与 `DATABASE_URL` 中的密码一致。为 `SECRET_KEY` 设置至少 32 个字符的随机值。保留 `HTTP_BIND=127.0.0.1` 和 `ASR_BACKEND=mock` 即可在本机试用。
+
+Edit `.env` and replace all example passwords. Match `POSTGRES_PASSWORD` to the password in `DATABASE_URL`. Set `SECRET_KEY` to a random value of at least 32 characters. Keep `HTTP_BIND=127.0.0.1` and `ASR_BACKEND=mock` for local testing.
+
+### 2. 启动演示 / Start the demo
+
+```sh
+docker compose --env-file .env -f infrastructure/compose.yaml up --build -d --wait
+docker compose --env-file .env -f infrastructure/compose.yaml exec -T api python /scripts/seed_demo.py
+docker compose --env-file .env -f infrastructure/compose.yaml exec -T api python /scripts/seed_preview.py
+```
+
+仅在空白演示库中按顺序执行。第一个脚本在没有活动时创建管理员和虚构任务，第二个脚本添加三个演示社区。已有数据的实例请跳过这两个脚本。
+
+Run the seed scripts in this order only on an empty demo database. The first creates the admin account and fictional tasks if no event exists. The second adds three preview communities. Skip both on existing deployments.
+
+| 入口 / Entry | 使用方法 / How to use |
+| --- | --- |
+| [医护端 / Staff](http://localhost:8080/staff/) | 选择演示社区和医生，授予麦克风权限。 / Select a demo site and clinician, then allow microphone access. |
+| [管理端 / Admin](http://localhost:8080/admin/) | 演示账号 / Demo username `aaaguai` · 密码取自 / Password from `ADMIN_PASSWORD` |
+| [健康检查 / Health](http://localhost:8080/api/v1/health) | 预期返回 / Expected response `{"status":"ok"}` |
+
+浏览器录音需要 `localhost` 或 HTTPS。界面目前使用中文。
+
+Microphone access requires `localhost` or HTTPS. The current user interface is in Chinese.
+
+### 3. 转录与验证 / Transcription and tests
+
+| `ASR_BACKEND` | 配置 / Configuration |
+| --- | --- |
+| `mock` | 返回固定演示文本，适合验证流程。 / Returns a fixed sample transcript for workflow tests. |
+| `server` | 设置 `ASR_SERVER_URL` 和 `ASR_MODEL`，连接已有的 FunASR HTTP 服务。 / Point these variables at a compatible FunASR HTTP service and model. |
+| `funasr` | 使用 `infrastructure/compose.cpu.yaml` 或 `infrastructure/compose.gpu.yaml` 覆盖配置。 / Add the CPU or GPU Compose override to run inference in the worker. |
+
+```sh
+docker compose --env-file .env -f infrastructure/compose.yaml exec -T -e DATABASE_URL=sqlite:// api python -m unittest discover -s tests -v
+```
+
+测试使用内存数据库和模拟转录，覆盖多人归档、重复提交、权限冲突、历史迁移与导出。
+
+The tests use an in-memory database and mock transcription to check shared visits, duplicate submissions, permissions, migrations, and export.
+
+## 项目结构 / Repository layout
+
+| 路径 / Path | 职责 / Purpose |
+| --- | --- |
+| [frontend/staff](frontend/staff/) · [frontend/admin](frontend/admin/) | 医护录音与管理复核 / Staff recording and admin review |
+| [backend/app](backend/app/) | FastAPI、SQLAlchemy、PostgreSQL 任务队列 / API, data access, and transcription queue |
+| [backend/alembic](backend/alembic/) | 数据库迁移 / Database migrations |
+| [infrastructure](infrastructure/) | Docker Compose、Nginx 与备份脚本 / Deployment, reverse proxy, and backups |
+| [scripts](scripts/) | 演示数据、导入与验收 / Demo data, imports, and verification |
+
+API 启动时自动运行 Alembic 迁移。自 `0005` 起，`followup_record_tasks` 是录音与患者任务关联的唯一来源。升级前请备份 PostgreSQL 和录音目录，单独保管 `.env`。
+
+The API applies Alembic migrations on startup. Since `0005`, `followup_record_tasks` is the sole link between recordings and patient tasks. Back up PostgreSQL and the audio directory before upgrading. Store `.env` separately.

@@ -34,7 +34,7 @@ services:
   worker:
     build:
       context: ../backend
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.server
       args:
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
     env_file: ../.env
@@ -52,7 +52,7 @@ services:
   nginx:
     image: nginx:1.27.5-alpine
     ports:
-      - "127.0.0.1:${HTTP_PORT:-8080}:80"
+      - "${HTTP_BIND:-127.0.0.1}:${HTTP_PORT:-8080}:80"
     volumes:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
       - ../frontend:/usr/share/nginx/html:ro

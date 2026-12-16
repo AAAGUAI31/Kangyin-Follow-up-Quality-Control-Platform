@@ -17,7 +17,7 @@ def main():
     if not admin_password or not staff_password: raise RuntimeError("Set ADMIN_PASSWORD and STAFF_PASSWORD")
     with SessionLocal.begin() as db:
         if db.scalar(select(Event).limit(1)): return
-        admin = User(username="admin", display_name="管理员", role="admin", password_hash=hash_password(admin_password))
+        admin = User(username="aaaguai", display_name="管理员", role="admin", password_hash=hash_password(admin_password))
         event = Event(name="演示随访活动 2026")
         db.add_all([admin, event]); db.flush()
         for i, name in enumerate(names):

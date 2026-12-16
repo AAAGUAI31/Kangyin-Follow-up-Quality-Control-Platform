@@ -1,0 +1,64 @@
+"""Ordered participants shared by drafts, follow-up queries and CSV."""
+from fastapi import HTTPException
+from sqlalchemy import select, and_, or_
+from .models import RecordTask, Task, Patient, Record, Community, User
+
+
+def first_task_id():
+    """One row per recording for legacy display fields, independent of search filters."""
+    return (select(RecordTask.task_id).where(RecordTask.record_id == Record.id)
+            .order_by(RecordTask.sort_order).limit(1).correlate(Record).scalar_subquery())
+
+
+def link_tasks(db, record, ids):
+    if (record.kind == "patient") != bool(ids):
+        raise ValueError("Only patient recordings require a nonempty task list")
+    db.add_all(RecordTask(record_id=record.id, task_id=tid, sort_order=i)
+               for i, tid in enumerate(ids))
+
+
+def rosters(db, ids):
+    result = {rid: {"task_ids": [], "patients": []} for rid in ids}
+    for start in range(0, len(ids), 500):
+        query = (select(RecordTask.record_id, Task.id, Patient.id, Patient.name, Patient.patient_code)
+                 .select_from(RecordTask).join(Task, Task.id == RecordTask.task_id)
+                 .join(Patient, Patient.id == Task.patient_id)
+                 .where(RecordTask.record_id.in_(ids[start:start+500]))
+                 .order_by(RecordTask.record_id, RecordTask.sort_order))
+        for rid, tid, pid, name, code in db.execute(query):
+            result[rid]["task_ids"].append(tid)
+            result[rid]["patients"].append(dict(task_id=tid, patient_id=pid,
+                                                patient_name=name, patient_code=code))
+    return result
+
+
+def validate_tasks(db, ids, user, lock=False):
+    if not ids or len(ids) != len(set(ids)):
+        raise HTTPException(422, "请选择患者且不可重复选择")
+    q = select(Task, Patient).join(Patient, Patient.id == Task.patient_id).where(Task.id.in_(ids))
+    if lock:
+        q = q.order_by(Task.id).with_for_update(of=Task).execution_options(populate_existing=True)
+    rows = db.execute(q).all()
+    if len(rows) != len(ids) or len({t.event_id for t, p in rows}) != 1:
+        raise HTTPException(422, "请选择同一次活动的有效患者任务")
+    for task, patient in rows:
+        if patient.community_id != user.community_id or (not task.is_shared and task.assigned_user_id != user.id):
+            raise HTTPException(403, "无权访问患者任务")
+    conflicts = [f"{p.name}（{p.patient_code}）" for t,p in rows if t.is_shared and t.status == "completed"]
+    if conflicts:
+        raise HTTPException(409, "本轮随访已完成：" + "、".join(conflicts))
+    return [t for t,p in rows]
+
+
+def matching_participant(*conditions):
+    return (select(RecordTask.record_id).join(Task, Task.id == RecordTask.task_id)
+            .join(Patient, Patient.id == Task.patient_id)
+            .where(RecordTask.record_id == Record.id, *conditions).correlate(Record, Community, User).exists())
+
+
+def can_read(user):
+    # Every assigned task must be accessible. Shared tasks belong to the recording doctor.
+    return matching_participant() & ~matching_participant(or_(
+        Patient.community_id.is_distinct_from(user.community_id),
+        and_(Task.is_shared.is_(False), Task.assigned_user_id.is_distinct_from(user.id)),
+        and_(Task.is_shared.is_(True), Record.staff_id != user.id)))

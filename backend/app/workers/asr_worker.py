@@ -3,6 +3,8 @@ import socket
 import time
 import threading
 import json
+import subprocess
+import tempfile
 import urllib.request
 import uuid
 from pathlib import Path
@@ -38,6 +40,21 @@ class FunASRServerTranscriber:
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def transcribe(self, audio_path):
+        if Path(audio_path).suffix.lower() != ".wav":
+            with tempfile.TemporaryDirectory(prefix="followup-asr-") as temporary:
+                wav_path = Path(temporary) / "audio.wav"
+                converted = subprocess.run(
+                    ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                     "-i", str(audio_path), "-vn", "-ac", "1", "-ar", "16000",
+                     "-c:a", "pcm_s16le", str(wav_path)],
+                    capture_output=True, text=True, timeout=3600,
+                )
+                if converted.returncode != 0:
+                    raise RuntimeError("录音格式转换失败：" + converted.stderr.strip()[:500])
+                return self._transcribe_wav(wav_path)
+        return self._transcribe_wav(audio_path)
+
+    def _transcribe_wav(self, audio_path):
         boundary = "----followup-" + uuid.uuid4().hex
         name = Path(audio_path).name
         mime = {".webm": "audio/webm", ".ogg": "audio/ogg", ".m4a": "audio/mp4", ".wav": "audio/wav", ".mp3": "audio/mpeg"}.get(Path(audio_path).suffix, "application/octet-stream")
@@ -76,14 +93,14 @@ def process(transcriber, job_id, record_id):
         result = transcriber.transcribe(audio)
         with SessionLocal.begin() as db:
             job = db.get(Job, job_id)
-            if job.status != "processing" or job.worker_id != WORKER_ID: return
+            if not job or job.status != "processing" or job.worker_id != WORKER_ID: return
             version = len(db.scalars(select(Transcript).where(Transcript.record_id == record_id)).all()) + 1
             db.add(Transcript(record_id=record_id, version=version, full_text=result["full_text"], segments=result["segments"], model_version=result["model"], language=result.get("language", "zh")))
             job.status = "completed"; job.lease_until = None; job.last_error = None
     except Exception as exc:
         with SessionLocal.begin() as db:
             job = db.get(Job, job_id)
-            if job.status != "processing" or job.worker_id != WORKER_ID: return
+            if not job or job.status != "processing" or job.worker_id != WORKER_ID: return
             job.last_error = str(exc)[:2000]
             job.status = "failed" if job.attempts >= 3 else "retry_wait"
             job.available_at = now() + timedelta(seconds=60 * job.attempts)

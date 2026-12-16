@@ -15,7 +15,7 @@ def multipart(event_id, csv_text):
 
 def main():
     wait_for_health()
-    admin = login("admin", os.environ["ADMIN_PASSWORD"])
+    admin = login("aaaguai", os.environ["ADMIN_PASSWORD"])
     suffix = uuid.uuid4().hex[:10]
     event_name = "自动配置验收-" + suffix
     username = "teststaff_" + suffix
