@@ -5,7 +5,7 @@ import json
 from sqlalchemy import delete, func, or_, select
 
 from app.db import SessionLocal
-from app.models import Audit, Community, Event, Job, Patient, Record, RecordTask, Task, Transcript, User
+from app.models import PatientCommunity, TaskDoctor, Audit, Community, Event, Job, Patient, Record, RecordTask, Task, Transcript, User
 from app.storage import LocalStorage
 
 
@@ -30,8 +30,11 @@ def main():
             raise RuntimeError("待删除社区与预期 C01-C30 不一致，停止删除")
         site_ids = [community.id for community in to_remove]
         users = db.scalars(select(User).where(User.community_id.in_(site_ids))).all()
-        patients = db.scalars(select(Patient).where(Patient.community_id.in_(site_ids))).all()
+        patients = db.scalars(select(Patient).join(PatientCommunity).where(PatientCommunity.community_id.in_(site_ids)).distinct()).all()
         patient_ids = [patient.id for patient in patients]
+        if db.scalar(select(PatientCommunity.patient_id).where(PatientCommunity.patient_id.in_(patient_ids),
+                     PatientCommunity.community_id.not_in(site_ids))):
+            raise RuntimeError("待删除患者跨站关联，停止删除")
         tasks = db.scalars(select(Task).where(Task.patient_id.in_(patient_ids))).all()
         task_ids = [task.id for task in tasks]
         linked_ids = select(RecordTask.record_id).where(RecordTask.task_id.in_(task_ids))

@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from app.db import SessionLocal
-from app.models import Community, Event, Patient, Task, User
+from app.models import PatientCommunity, TaskDoctor, Community, Event, Patient, Task, User
 from app.security import hash_password
 
 
@@ -52,18 +52,25 @@ def main():
                 db.flush()
             for patient_code, name, sex, age in patients:
                 patient = db.scalar(select(Patient).where(
-                    Patient.community_id == community.id,
                     Patient.patient_code == patient_code))
                 if not patient:
-                    patient = Patient(community_id=community.id, patient_code=patient_code,
+                    patient = Patient(patient_code=patient_code,
                                       name=name, sex=sex, age=age)
                     db.add(patient)
                     db.flush()
-                task = db.scalar(select(Task).where(
+                if patient.name != name or patient.sex != sex:
+                    raise ValueError("演示患者编号已被占用")
+                if not db.get(PatientCommunity,(patient.id, community.id)):
+                    db.add(PatientCommunity(patient_id=patient.id,community_id=community.id))
+                    db.flush()
+                task = db.scalar(select(Task).where(Task.community_id==community.id,
                     Task.event_id == event.id, Task.patient_id == patient.id))
                 if not task:
-                    db.add(Task(event_id=event.id, patient_id=patient.id,
-                                assigned_user_id=doctor.id))
+                    task = Task(event_id=event.id, patient_id=patient.id,community_id=community.id)
+                    db.add(task)
+                    db.flush()
+                if not db.get(TaskDoctor,(task.id,doctor.id)):
+                    db.add(TaskDoctor(task_id=task.id,user_id=doctor.id))
     print("Ready: 3 fictional communities, 3 doctors, 9 patients, 9 tasks")
 
 

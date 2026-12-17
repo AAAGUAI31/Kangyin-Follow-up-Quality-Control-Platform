@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import Audit, Community, Event, Patient, Task, User
+from app.models import PatientCommunity, TaskDoctor, Audit, Community, Event, Patient, Task, User
 from app.security import hash_password
 
 
@@ -18,9 +18,10 @@ def get_or_create(db, model, criteria, values, stats, label):
     obj = db.scalar(select(model).filter_by(**criteria))
     if obj:
         for field, value in values.items():
-            if field == "password_hash" or (model is Task and (field in ("status", "effective_record_id") or
-                (field == "assigned_user_id" and obj.is_shared and obj.status == "completed"))):
+            if field == "password_hash" or (model is Patient and value is None):
                 continue
+            if model is Patient and field == "sex" and not obj.sex:
+                obj.sex = value
             if getattr(obj, field) != value:
                 raise ValueError(f"{label} 已存在但 {field} 不一致：{criteria}")
         stats[label + "_existing"] += 1
@@ -67,13 +68,16 @@ def main():
                         stats["patients_shared_by_doctors"] += len(site["patients"])
                 for row in site["patients"]:
                     patient = get_or_create(
-                        db, Patient, {"community_id": community.id, "patient_code": row["code"]},
+                        db, Patient, {"patient_code": row["code"].strip()},
                         {"name": row["name"], "sex": row["sex"], "age": None},
                         stats, "patient")
-                    get_or_create(db, Task, {"event_id": event.id, "patient_id": patient.id},
-                                  {"assigned_user_id": primary.id if primary else None,
-                                   "is_shared": primary is None, "status": "pending",
-                                   "effective_record_id": None}, stats, "task")
+                    membership = {"patient_id": patient.id, "community_id": community.id}
+                    get_or_create(db, PatientCommunity, membership, {}, stats, "membership")
+                    task = get_or_create(db, Task, dict(membership,event_id=event.id),
+                                         {"is_shared": primary is None}, stats, "task")
+                    if primary:
+                        get_or_create(db, TaskDoctor, {"task_id":task.id,"user_id":primary.id},
+                                      {}, stats, "assignment")
             if stats["community_created"] or stats["patient_created"]:
                 administrator = db.scalar(select(User).where(User.role == "admin"))
                 db.add(Audit(user_id=administrator.id if administrator else None,

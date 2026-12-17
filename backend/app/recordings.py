@@ -231,18 +231,14 @@ def finish(record_id: str, body: EndDraft, x_device_id: str = Header(...),
         raise HTTPException(409, "片段尚未全部同步，请稍后重试")
     if sum(chunk.size for chunk in chunks) > 512 * 1024 * 1024:
         raise HTTPException(413, "录音总量超过 512 MB")
-    tasks = []
     if record.kind == "patient":
         ids = rosters(db, [record.id])[record.id]["task_ids"]
-        tasks = validate_tasks(db, ids, user, lock=True)
+        validate_tasks(db, ids, user, lock=True)
     key, size, digest = assemble(record, chunks)
     record.audio_key = key; record.audio_bytes = size; record.audio_sha256 = digest
     record.audio_mime = "audio/mp4"; record.upload_status = "uploaded"
     record.completed_at = now(); record.duration_seconds = body.duration_seconds
     record.note = body.note; record.draft_state = "finalized"
-    for task in tasks:
-        if task.is_shared: task.assigned_user_id = user.id
-        task.status = "completed"; task.effective_record_id = record.id
     db.add(Job(record_id=record.id, status="queued"))
     db.add(Audit(user_id=user.id, action="finish_recording", target_id=record.id))
     db.commit()

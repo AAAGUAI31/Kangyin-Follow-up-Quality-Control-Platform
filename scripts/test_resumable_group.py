@@ -98,7 +98,7 @@ with SessionLocal() as db:
             status, transcripts = call("GET", f"/recordings/{record_id}/transcript", admin_token)
             assert status == 200 and len(transcripts) == 1, transcripts
         with SessionLocal() as check:
-            task = check.scalar(select(Task).join(Patient).where(Patient.community_id == site.id))
+            task = check.scalar(select(Task).join(Patient).where(Task.community_id == site.id))
         status, patient_draft = post("/recordings/draft", staff_token,
             {"kind": "patient", "task_id": task.id, "consent_confirmed": True, "device_id": device})
         assert status == 200, patient_draft

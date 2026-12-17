@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.workers import asr_worker
 from app import recordings as rec, main
 from app.db import Base
-from app.models import Community, User, Event, Patient, Task, Record, RecordTask, Job, Transcript
+from app.models import Community, User, Event, Patient, Task, Record, RecordTask, Job, Transcript, PatientCommunity, TaskDoctor, now
 
 
 class JointVisit(unittest.TestCase):
@@ -35,8 +35,9 @@ class JointVisit(unittest.TestCase):
         self.user = User(id="d", community_id="c", role="staff", display_name="医生", username="d", password_hash="")
         db.add_all([self.user, Community(id="c", code="c", name="站点"), Event(id="e",name="活动")])
         for i in range(20):
-            db.add(Patient(id=str(i), community_id="c", patient_code=f"{i:05}", name=f"患者{i}"))
-            db.add(Task(id=str(i), patient_id=str(i), event_id="e", is_shared=True))
+            db.add(Patient(id=str(i), patient_code=f"{i:05}", name=f"患者{i}"))
+            db.add(PatientCommunity(patient_id=str(i),community_id="c"))
+            db.add(Task(id=str(i), community_id="c", patient_id=str(i), event_id="e", is_shared=True))
         db.commit()
 
     def start(self, **kwargs):
@@ -68,7 +69,7 @@ class JointVisit(unittest.TestCase):
                 self.assertEqual(self.finish(rid)["task_ids"], ids)
                 self.finish(rid)
                 self.assertEqual(db.query(Job).filter_by(record_id=rid).count(), 1)
-                self.assertEqual(db.query(Task).filter_by(effective_record_id=rid,status="completed").count(), n)
+                self.assertEqual(main.summary(db=db,user=self.user)["in_progress"], n)
                 self.assertEqual(main.followup(rid,db,self.user)["task_ids"], ids)
                 with patch.object(asr_worker, "SessionLocal", sessionmaker(db.get_bind())):
                     job_id, record_id = asr_worker.claim()
@@ -79,14 +80,13 @@ class JointVisit(unittest.TestCase):
                 result = main.followups(search="00000",db=db,user=self.user)
                 self.assertEqual(result["total"],1)
                 self.assertEqual(result["items"][0]["task_ids"],ids)
-                response = main.export_followups(search="00000",assigned_user_id="d",status="completed",db=db,user=self.user)
+                response = main.export_followups(search="00000",assigned_user_id="d",status="in_progress",db=db,user=self.user)
                 row, = list(csv.DictReader(io.StringIO(response.body.decode("utf-8-sig"))))
                 self.assertEqual(row["患者编号"], "、".join(i.zfill(5) for i in ids))
                 self.assertEqual(row["患者姓名"], "、".join("患者"+i for i in ids))
                 self.assertEqual(row["转录全文"],"模拟转录：随访录音已归档。")
                 db.query(RecordTask).delete()
                 db.query(Record).delete()
-                db.query(Task).update(dict(status="pending",effective_record_id=None))
                 db.commit()
         self.assertEqual(assemble.call_count,4)
 
@@ -115,7 +115,7 @@ class JointVisit(unittest.TestCase):
         for _ in range(2):
             main.finalize(rid,main.Finalize(duration_seconds=1),db,self.user)
         self.assertEqual(db.query(Job).count(),1)
-        self.assertEqual(db.get(Task,"0").effective_record_id,rid)
+        self.assertEqual(main.tasks(db=db,user=self.user)[0]["completed_visits"],1)
 
     def test_legacy_and_permissions(self):
         db = self.db
@@ -125,7 +125,7 @@ class JointVisit(unittest.TestCase):
         self.assertEqual(main.followups(db=db,user=self.user)["total"],2)
         task = db.get(Task,"1")
         task.is_shared = False
-        task.assigned_user_id = "other"
+        db.add(TaskDoctor(task_id=task.id,user_id="other"))
         db.commit()
         self.assertEqual(main.followups(db=db,user=self.user)["total"],1)
         with self.assertRaises(HTTPException):
@@ -133,15 +133,114 @@ class JointVisit(unittest.TestCase):
         with self.assertRaises(HTTPException):
             rec.detail(rid,db,self.user)
 
+    def history(self, tid, n, doctor="d"):
+        for _ in range(n):
+            r = Record(staff_id=doctor,created_by=doctor,consent_recorded_at=now(),completed_at=now(),
+                       draft_state="finalized",upload_status="uploaded",duration_seconds=12)
+            self.db.add(r)
+            self.db.flush()
+            self.db.add(RecordTask(record_id=r.id,task_id=tid,sort_order=0))
+        self.db.commit()
+
+    def add_doctor(self, name, site):
+        doctor = User(id=name, community_id=site, role="staff", display_name=name, username=name,password_hash="")
+        self.db.add(doctor)
+        self.db.commit()
+        return doctor
+
+    def import_rows(self, rows, event="e"):
+        upload=AsyncMock()
+        upload.read.return_value=("community_code,patient_code,patient_name,doctor_username,sex\n"+rows).encode()
+        return asyncio.run(main.import_tasks(event,upload,self.db,self.user))
+
+    def test_global_identity(self):
+        db = self.db
+        db.add_all([Event(id="e2",name="活动2"),Community(id="b",name="B",code="b"),
+                    Community(id="a",name="A",code="a")])
+        doctors=[self.add_doctor(f"d{i}",site) for i,site in enumerate("aabbcc")]
+        admin=User(id="admin",role="admin")
+        data="".join(f"{d.community_id},00077,同一人,{d.id},女\n" for d in doctors)
+        result=self.import_rows(data)
+        self.assertEqual((result["created_patients"],result["created_tasks"],result["new_assignments"]),(1,3,6))
+        self.assertEqual(self.import_rows(data)["skipped_tasks"],6)
+        self.import_rows("c,00077,同一人,d5,女\n","e2")
+        for i,d in enumerate(doctors):
+            event="e2" if i==5 else "e"
+            row,=[t for t in main.tasks(event_id=event,db=db,user=d) if t["patient_code"]=="00077"]
+            self.assertEqual(row["completed_visits"],i)
+            self.assertEqual(row["remaining_visits"],6-i)
+            created=main.create_followup(main.CreateRecord(task_id=row["id"],consent_confirmed=True),None,db,d)
+            rid=created["id"]
+            db.get(Record,rid).upload_status="uploaded"
+            db.commit()
+            main.finalize(rid,main.Finalize(duration_seconds=30),db,d)
+            if i==0:
+                with self.assertRaises(HTTPException):
+                    main.followup(rid,db,doctors[1])
+        for d in doctors:
+            rows=[t for t in main.tasks(db=db,user=d) if t["patient_code"]=="00077"]
+            self.assertTrue(all(t["completed_visits"]==6 for t in rows))
+            with self.assertRaises(HTTPException) as problem:
+                rec.start_draft(rec.StartDraft(kind="patient",task_ids=[rows[0]["id"]],
+                    consent_confirmed=True,device_id=self.device),db,d)
+            self.assertEqual(problem.exception.status_code,409)
+        self.assertEqual(main.summary(db=db,user=admin)["total"],21)
+        self.assertEqual(main.summary(event_id="e2",db=db,user=admin)["completed_visits"],6)
+        self.assertEqual(main.summary(community_id="b",db=db,user=admin)["completed"],1)
+        self.assertEqual(len(main.tasks(assigned_user_id="d0",db=db,user=admin)),1)
+        history=main.visit_history(db,admin)
+        self.assertEqual([v["staff_id"] for v in history],[d.id for d in doctors])
+        self.assertEqual(len(set(v["community_id"] for v in history)),3)
+        with self.assertRaises(HTTPException):
+            self.import_rows("b,00077,同一人,d2,男\n")
+        db.rollback()
+        with self.assertRaises(HTTPException):
+            self.import_rows("a,00077,不同姓名,d0,女\n")
+
+    @patch.object(rec,"assemble",return_value=("joint.mp4",10,"0"*64))
+    def test_independent_visit_numbers(self,assemble):
+        for i,n in enumerate([2,4,5]):
+            self.history(str(i),n)
+        rid=self.start(task_ids=["0","1","2"])["id"]
+        self.upload(rid)
+        self.finish(rid)
+        self.db.query(Job).update(dict(status="failed"))
+        self.db.commit()
+        self.assertEqual([t["completed_visits"] for t in main.tasks(db=self.db,user=self.user)[:3]],[3,5,6])
+        self.assertEqual(main.summary(db=self.db,user=self.user)["completed_visits"],14)
+        self.assertEqual(len([r for r in main.visit_history(self.db,self.user) if r["id"]==rid]),3)
+        self.history("2",2)
+        self.assertEqual(main.summary(db=self.db,user=self.user)["completed_visits"],14)
+
+    @patch.object(rec,"assemble",return_value=("last.mp4",10,"0"*64))
+    def test_two_open_drafts_compete_for_last_visit(self,assemble):
+        self.history("0",5)
+        original=self.user
+        first=self.start(task_id="0")["id"]
+        self.upload(first)
+        self.user=self.add_doctor("other","c")
+        second=self.start(task_ids=["0","1"])["id"]
+        self.upload(second)
+        other=self.user
+        self.user=original
+        self.finish(first)
+        self.user=other
+        with self.assertRaises(HTTPException) as error:
+            self.finish(second)
+        self.assertEqual(error.exception.status_code,409)
+        self.assertEqual(rec.active_draft(self.db,other)["id"],second)
+        self.assertEqual(main.summary(db=self.db,user=other)["completed_visits"],6)
+        self.assertEqual(assemble.call_count,1)
+
     def test_conflict(self):
         rid = self.start(task_ids=["0","1"])["id"]
         self.upload(rid)
-        self.db.get(Task,"1").status="completed"
+        self.history("1",6)
         self.db.commit()
         with self.assertRaises(HTTPException) as error:
             self.finish(rid)
         self.assertIn("00001", error.exception.detail)
-        self.assertEqual(self.db.get(Task,"0").status,"pending")
+        self.assertEqual(main.tasks(db=self.db,user=self.user)[0]["completed_visits"],0)
         self.assertEqual(rec.active_draft(self.db,self.user)["id"],rid)
         self.assertEqual(self.db.query(Job).count(),0)
 

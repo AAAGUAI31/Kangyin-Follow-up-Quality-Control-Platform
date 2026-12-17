@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import CheckConstraint, String, Integer, DateTime, ForeignKey, Text, JSON, Boolean, UniqueConstraint
+from sqlalchemy import ForeignKeyConstraint, CheckConstraint, String, Integer, DateTime, ForeignKey, Text, JSON, Boolean, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 from .db import Base
 
@@ -24,13 +24,17 @@ class User(Base):
 
 class Patient(Base):
     __tablename__ = "patients"
-    __table_args__ = (UniqueConstraint("community_id", "patient_code"),)
+    __table_args__ = (UniqueConstraint("patient_code", name="uq_patient_code"),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
-    community_id: Mapped[str] = mapped_column(ForeignKey("communities.id"))
     patient_code: Mapped[str] = mapped_column(String(40))
     name: Mapped[str] = mapped_column(String(80))
     sex: Mapped[str | None] = mapped_column(String(8))
     age: Mapped[int | None] = mapped_column(Integer)
+
+class PatientCommunity(Base):
+    __tablename__ = "patient_communities"
+    patient_id: Mapped[str] = mapped_column(ForeignKey("patients.id", ondelete="CASCADE"), primary_key=True)
+    community_id: Mapped[str] = mapped_column(ForeignKey("communities.id"), primary_key=True)
 
 class Event(Base):
     __tablename__ = "events"
@@ -41,14 +45,22 @@ class Event(Base):
 
 class Task(Base):
     __tablename__ = "followup_tasks"
-    __table_args__ = (UniqueConstraint("event_id", "patient_id"),)
+    __table_args__ = (
+        UniqueConstraint("event_id", "patient_id", "community_id", name="uq_task_scope"),
+        ForeignKeyConstraint(["patient_id", "community_id"],
+                             ["patient_communities.patient_id", "patient_communities.community_id"],
+                             name="fk_task_membership"),
+    )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     event_id: Mapped[str] = mapped_column(ForeignKey("events.id"))
     patient_id: Mapped[str] = mapped_column(ForeignKey("patients.id"))
-    assigned_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    community_id: Mapped[str] = mapped_column(ForeignKey("communities.id"))
     is_shared: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    status: Mapped[str] = mapped_column(String(20), default="pending")
-    effective_record_id: Mapped[str | None] = mapped_column(String(36))
+
+class TaskDoctor(Base):
+    __tablename__ = "task_doctors"
+    task_id: Mapped[str] = mapped_column(ForeignKey("followup_tasks.id", ondelete="CASCADE"), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True, index=True)
 
 class Record(Base):
     __tablename__ = "followup_records"

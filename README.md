@@ -8,9 +8,18 @@ Kangyin FQC helps community care teams record follow-up visits. Reviewers can fi
 
 ## 中文
 
+### 六次随访达标
+
+患者编号在全项目唯一，导入时按文本保留前导零。同一患者跨医生、站点和活动累计六次后达标。可用同一编号、不同站点或医生的多行 CSV 进行分配。姓名或已知性别发生冲突时，请先核对资料。
+
+- 仅计已上传并归档的患者录音。每位患者在同一录音中只计一次。转录失败仍计入，草稿、放弃记录和团体活动不计。
+- 看板按患者去重，达标率为达标人数除以纳入人数。人次完成率为累计有效人次（每人最多六次）除以计划人次（人数 × 6）。筛选改变患者范围，个人进度仍取全局历史。
+- 站点和医生可共同管理患者。实际人次按录音站点和录音医生统计，多人录音的时长只计一次。医护端共享进度，其他医生的录音和转录不随进度共享。
+- 管理员点击次数分布查看患者，再点击日期查看录音。可分别导出患者进度、医生工作量和录音档案。用电子表格打开 CSV 时请将患者编号列指定为文本。
+
 ### 一次随访，多名患者
 
-一次随访如果有三位患者参加，医生只需要录音一次。归档后，系统完成三项患者任务，保存一份录音，提交一次转录。质控人员用任一患者的姓名或编号都能找到这条记录。CSV 按录音导出一行，姓名与编号按勾选顺序一一对应。所有参与者共用同一份转录全文，系统不区分说话人。
+一次随访如果有三位患者参加，医生只需要录音一次。归档后，三位患者各增加一次随访，保存一份录音，提交一次转录。质控人员用任一患者的姓名或编号都能找到这条记录。CSV 按录音导出一行，姓名与编号按勾选顺序一一对应。所有参与者共用同一份转录全文，系统不区分说话人。
 
 | 工作场景 | 操作与结果 |
 | --- | --- |
@@ -25,9 +34,18 @@ Kangyin FQC helps community care teams record follow-up visits. Reviewers can fi
 
 ## English
 
+### Six visits per patient
+
+Patient codes are project-wide text identifiers. Keep leading zeros when importing or opening CSV files. Repeat a code on separate assignment rows for different sites or clinicians. Resolve any conflicting names or known sex values before importing.
+
+- Each uploaded, archived patient recording counts once per participant across all sites, clinicians and events, even if transcription fails. Drafts, abandoned sessions and group activities do not count.
+- Filters select patients without resetting their progress. The attainment rate measures the share of unique patients with six visits. Visit completion divides credited visits (up to six per patient) by six times the patient count.
+- Workload follows the actual site and recording clinician. Shared audio counts once for duration. Sharing progress does not grant access to another clinician’s recordings or transcripts.
+- In the dashboard, select a visit count to see the patient matrix and a date to open a recording. Export patient progress, clinician workload or recordings separately.
+
 ### One recording for a shared visit
 
-When three patients attend a visit together, the clinician records the conversation once. Archiving completes three patient tasks and queues one recording for transcription. Reviewers can search for any participant by name or ID. The CSV contains one row per recording, with names and IDs in selection order. All participants share the full transcript. The system does not identify individual speakers.
+When three patients attend a visit together, the clinician records the conversation once. Archiving adds one visit to each patient’s history and queues one recording for transcription. Reviewers can search for any participant by name or ID. The CSV contains one row per recording, with names and IDs in selection order. All participants share the full transcript. The system does not identify individual speakers.
 
 | Workflow | What happens |
 | --- | --- |
@@ -113,3 +131,16 @@ The tests use an in-memory database and mock transcription to check shared visit
 API 启动时自动运行 Alembic 迁移。自 `0005` 起，`followup_record_tasks` 是录音与患者任务关联的唯一来源。升级前请备份 PostgreSQL 和录音目录，单独保管 `.env`。
 
 The API applies Alembic migrations on startup. Since `0005`, `followup_record_tasks` is the sole link between recordings and patient tasks. Back up PostgreSQL and the audio directory before upgrading. Store `.env` separately.
+
+
+### 升级到 0006 / Upgrading to 0006
+
+升级前停写并在隔离库恢复最新备份，核对同号冲突、患者人数、录音关联和随访次数分布。迁移将同号患者合并为全局档案，保留站点和医生关系。回退需恢复升级前的数据库备份和对应版本代码。请勿直接对生产库运行测试。
+
+Pause writes and rehearse the migration on an isolated copy of the latest backup. Check identity conflicts, unique patients, recording links and visit counts. Revision 0006 merges matching patient codes and retains site and clinician assignments. Rollback requires restoring the pre-upgrade database and matching application version.
+
+Run the dashboard and CSV tests with Node.js from the repository root. 看板与导出测试可在项目根目录运行。
+
+```sh
+node --test scripts/test_visit_stats.js
+```

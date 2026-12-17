@@ -31,8 +31,8 @@ with SessionLocal() as db:
     doctors = db.scalars(select(User).where(User.community_id == site.id, User.role == "staff")).all()
     outsider = db.scalar(select(User).where(User.role == "staff", User.community_id != site.id))
     pool = db.scalars(select(Task).join(Patient).where(
-        Patient.community_id == site.id, Task.event_id == event.id)).all()
-    assert len(pool) == 14 and all(t.is_shared and t.assigned_user_id is None for t in pool)
+        Task.community_id == site.id, Task.event_id == event.id)).all()
+    assert len(pool) == 14 and all(t.is_shared for t in pool)
     ids = {task.id for task in pool}
     counts = []
     for doctor in doctors:

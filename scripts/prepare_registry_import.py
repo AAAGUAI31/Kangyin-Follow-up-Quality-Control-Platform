@@ -67,15 +67,26 @@ def main(staff_path, patient_path, output_path):
             site["patients"].append({"code": code, "name": name, "sex": cells.get(6) or None})
             site["prefixes"].add(code[:3])
 
-    codes = Counter(p["code"] for site in sites.values() for p in site["patients"])
-    duplicates = [code for code, count in codes.items() if count > 1]
-    if duplicates:
-        raise ValueError(f"患者编号重复：{duplicates[:10]}")
+    site_counts = Counter(code for site in sites.values() for code in {p["code"] for p in site["patients"]})
+    identity = {}
+    for site in sites.values():
+        for patient in site["patients"]:
+            previous = identity.setdefault(patient["code"], patient.copy())
+            if previous["name"] != patient["name"] or (previous["sex"] and patient["sex"] and previous["sex"] != patient["sex"]):
+                raise ValueError(f"跨站患者身份冲突：{patient['code']}")
+            previous["sex"] = previous["sex"] or patient["sex"]
     for key, site in sites.items():
+        # Infer the site from its local registry, excluding shared cross-site codes.
+        unique_prefixes = {p["code"][:3] for p in site["patients"]
+                           if site_counts[p["code"]] == 1}
+        if unique_prefixes:
+            site["prefixes"] = unique_prefixes
         if not site["patients"] or len(site["prefixes"]) != 1:
             raise ValueError(f"站点患者缺失或编号前缀不一致：{key}")
         site["code"] = "S" + next(iter(site.pop("prefixes")))
         site["name"] = f"{site['area']}·{site['patient_station']}"
+    if len({s["code"] for s in sites.values()}) != len(sites):
+        raise ValueError("无法唯一确定服务站编号，请核对跨站患者来源")
     payload = {"sources": {"staff_sha256": file_hash(staff_path),
                             "patients_sha256": file_hash(patient_path)},
                "sites": sorted(sites.values(), key=lambda item: item["code"]),

@@ -5,7 +5,7 @@ import json
 from sqlalchemy import func, select
 
 from app.db import SessionLocal
-from app.models import Audit, Community, Event, Patient, Task, User
+from app.models import PatientCommunity, TaskDoctor, Audit, Community, Event, Patient, Task, User
 
 
 def main():
@@ -21,18 +21,18 @@ def main():
         doctors = db.scalars(select(User).where(User.community_id == site.id, User.role == "staff")).all()
         if {doctor.display_name for doctor in doctors} != {"范志豪", "张欣怡"}:
             raise RuntimeError("站点医生名单不匹配")
-        patients = db.scalars(select(Patient).where(Patient.community_id == site.id)).all()
+        patients = db.scalars(select(Patient).join(PatientCommunity).where(PatientCommunity.community_id == site.id)).all()
         if len(patients) != 14:
             raise RuntimeError(f"预期 14 位患者，实际 {len(patients)} 位")
         existing = {task.patient_id: task for task in db.scalars(
-            select(Task).where(Task.event_id == event.id, Task.patient_id.in_([p.id for p in patients]))
+            select(Task).where(Task.community_id==site.id, Task.event_id == event.id, Task.patient_id.in_([p.id for p in patients]))
         )}
         if any(not task.is_shared for task in existing.values()):
             raise RuntimeError("已有非共享任务，请人工核对后处理")
         missing = [patient for patient in patients if patient.id not in existing]
         if args.apply:
             db.add_all(Task(event_id=event.id, patient_id=patient.id, is_shared=True,
-                            assigned_user_id=None, status="pending") for patient in missing)
+                            community_id=site.id) for patient in missing)
             if missing:
                 administrator = db.scalar(select(User).where(User.role == "admin"))
                 db.add(Audit(user_id=administrator.id if administrator else None,

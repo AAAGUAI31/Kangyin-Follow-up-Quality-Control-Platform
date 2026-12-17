@@ -21,12 +21,13 @@
     $('consentConfirmed').checked=false;
   }
   function togglePatient(id){
-    if(active||creating)return;
+    if(active||creating||!tasks.find(t=>t.id===id)?.remaining_visits)return;
     if(chosen.has(id))chosen.delete(id);else chosen.add(id);
     $('consentConfirmed').checked=false;
     render();
   }
   const stage=name=>{['selection','recordPage','review','done'].forEach(id=>$(id).classList.toggle('hidden',id!==name));const n=name==='selection'?1:name==='recordPage'?2:3;$('stageTag').textContent=`步骤 ${n} / 3`;[1,2,3].forEach(i=>$('s'+i).classList.toggle('on',i<=n))};
+  let visitFilter='';
   function render(){
     const group=mode==='group';
     $('patientMode').classList.toggle('active',!group);$('groupMode').classList.toggle('active',group);
@@ -40,16 +41,34 @@
     const q=$('patientSearch').value.trim().toLowerCase();
     const byId=new Map(tasks.map(t=>[t.id,t]));
     const people=active?.patients||Array.from(chosen,id=>byId.get(id)).filter(Boolean);
-    const event=byId.get(chosen.values().next().value)?.event_id;
     const locked=!!active||creating;
-    const multipleEvents=new Set(tasks.map(t=>t.event_id)).size>1;
-    $('patientList').innerHTML=tasks.filter(t=>(t.patient_name+t.patient_code).toLowerCase().includes(q)).map(t=>{
-      const checked=chosen.has(t.id),other=event&&event!==t.event_id;
-      const disabled=locked||other||(t.is_shared&&t.status==='completed');
-      return `<button type="button" class="patient ${checked?'active':''}" role="checkbox" aria-checked="${checked}" ${disabled?'disabled':''} data-id="${api.esc(t.id)}"><span class="avatar" aria-hidden="true">${checked?'☑':'☐'}</span><span><b>${api.esc(t.patient_name)}</b><br><span class="pmeta">${api.esc(t.patient_code)} · ${t.status==='completed'?'已完成':'待完成'}${multipleEvents?' · '+api.esc(t.event_name):''}${other?'（不同活动）':''}</span></span></button>`;
-    }).join('')||'<p class="tiny">没有找到患者任务</p>';
+    const events=new Map(tasks.map(t=>[t.event_id,t.event_name]));
+    const picker=$('visitEvent'), previous=picker.value;
+    picker.innerHTML='<option value="">全部活动</option>'+Array.from(events,([id,name])=>`<option value="${api.esc(id)}">${api.esc(name)}</option>`).join('');
+    picker.value=events.has(previous)?previous:'';
+    picker.classList.toggle('hidden',events.size<2);
+    picker.disabled=locked;
+    const event=picker.value||byId.get(chosen.values().next().value)?.event_id;
+    for(const b of $('visitTabs').querySelectorAll('button'))b.setAttribute('aria-pressed',String(b.dataset.state===visitFilter));
+    const distinct=new Map();
+    for(const t of tasks){
+      if(event&&t.event_id!==event)continue;
+      if(!distinct.has(t.patient_id)||chosen.has(t.id))distinct.set(t.patient_id,t);
+    }
+    const visible=[...distinct.values()].filter(t=>(!visitFilter||t.progress_status===visitFilter)&&
+      (t.patient_name+t.patient_code).toLowerCase().includes(q));
+    visible.sort((a,b)=>Number(!a.remaining_visits)-Number(!b.remaining_visits));
+    $('patientList').innerHTML=visible.map(t=>{
+      const checked=chosen.has(t.id), done=!t.remaining_visits;
+      const segments=Array.from({length:t.required_visits},(_,i)=>`<i class="${i<t.completed_visits?'filled':''}"></i>`).join('');
+      return `<button type="button" class="patient ${t.progress_status} ${checked?'active':''}" role="checkbox" aria-checked="${checked}" ${locked||done?'disabled':''} data-id="${api.esc(t.id)}">
+        <span class="avatar" aria-hidden="true">${done?'✓':checked?'☑':'☐'}</span>
+        <span class="person"><span><b>${api.esc(t.patient_name)}</b><b class="vcount">${t.completed_visits} / ${t.required_visits} 次</b></span>
+        <span class="pmeta">${api.esc(t.patient_code)}${events.size>1?' · '+api.esc(t.event_name):''}</span>
+        <span><span class="segments" aria-hidden="true">${segments}</span><span class="vleft">${done?'已达标':t.completed_visits?'剩余 '+t.remaining_visits+' 次':'未开始'}</span></span></span></button>`;
+    }).join('')||'<p class="tiny">没有符合条件的患者</p>';
     $('chosen').innerHTML=people.length?`<strong>已选择 ${people.length} 名患者</strong> ${locked?'':'<button type="button" data-clear>清空</button>'}<br>`+
-      people.map(p=>`<button type="button" data-id="${api.esc(p.task_id||p.id)}" ${locked?'disabled':''}>${api.esc(labels([p]))}${locked?'':' ×'}</button>`).join(''):'请选择患者';
+      people.map(p=>`<button type="button" data-id="${api.esc(p.task_id||p.id)}" ${locked?'disabled':''}>${api.esc(labels([p]))}${!locked?' · 第 '+(p.completed_visits+1)+' 次':''}${locked?'':' ×'}</button>`).join(''):'请选择患者';
     $('begin').disabled=!doctor||locked||(group?!$('groupRound').value:!chosen.size);
     for(const id of ['center','clinic','doctor','patientMode','groupMode'])$(id).disabled=creating;
   }
@@ -58,7 +77,7 @@
     const request=++doctorRequest;
     doctor=directory.doctors.find(d=>d.id===$('doctor').value)||null;
     resetSelection();tasks=[];active=null;api.setToken('');
-    $('patientSearch').value='';
+    $('patientSearch').value='';visitFilter='';$('visitEvent').value='';
     $('activity').textContent=doctor?'正在加载随访任务…':'请选择服务站和医生';
     render();
     if(doctor){
@@ -113,7 +132,7 @@
     if(creating||active)return;creating=true;render();
     try{active=await api.request('/recordings/draft',{method:'POST',body:JSON.stringify({kind:mode,task_ids:mode==='patient'?[...chosen]:null,group_round:mode==='group'?Number($('groupRound').value):null,consent_confirmed:true,device_id:deviceId})});meta={recordId:active.id,mode,duration:0,nextSegment:0,wantFinish:false,note:''};saveMeta();await startMic();render()}
     catch(error){alert('无法开始录音：'+error.message);if(active)showResume(active)}
-    finally{creating=false;render()}
+    finally{creating=false;render();if(!active)refreshProgress()}
   }
   async function submit(){
     if(!active||!meta)return;meta.wantFinish=true;meta.note=$('notes').value.trim();saveMeta();$('submit').disabled=true;$('submit').textContent='正在同步并归档…';
@@ -135,6 +154,28 @@
   $('center').value=savedSite?centerOf(savedSite):'';
   $('center').onchange=()=>selectCenter().catch(e=>alert(e.message));$('clinic').onchange=()=>selectClinic().catch(e=>alert(e.message));$('doctor').onchange=()=>selectDoctor().catch(e=>alert(e.message));
   $('patientMode').onclick=()=>{if(active)return showResume(active);mode='patient';$('consentConfirmed').checked=false;render()};$('groupMode').onclick=()=>{if(active)return showResume(active);mode='group';$('consentConfirmed').checked=false;render()};
+  $('visitEvent').onchange=()=>{resetSelection();render()};
+  $('visitTabs').onclick=e=>{const b=e.target.closest('[data-state]');if(b){visitFilter=b.dataset.state;render()}};
+  let refreshing=false;
+  async function refreshProgress(){
+    if(refreshing||!doctor||mode!=='patient'||creating||active||document.hidden)return;
+    const request=doctorRequest;
+    refreshing=true;
+    try{
+      const available=await api.request('/tasks');
+      if(request!==doctorRequest||creating||active)return;
+      const old=new Map(tasks.map(t=>[t.id,t.completed_visits]));
+      const valid=available.filter(t=>chosen.has(t.id)&&t.remaining_visits);
+      if(valid.length!==chosen.size||valid.some(t=>old.get(t.id)!==t.completed_visits)){
+        resetSelection(valid.map(t=>t.id));
+        $('activity').textContent='随访进度已更新，请重新核对名单并确认授权';
+      }
+      if(JSON.stringify(available)!==JSON.stringify(tasks)){tasks=available;render()}
+    }catch{/* Keep the last known roster while offline. Creation is validated on the server. */}
+    finally{refreshing=false}
+  }
+  setInterval(refreshProgress,30000);
+  window.addEventListener('focus',refreshProgress);
   $('groupRound').onchange=render;$('patientSearch').oninput=render;$('patientList').onclick=e=>{const b=e.target.closest('[data-id]');if(b)togglePatient(b.dataset.id)};$('begin').onclick=create;
   $('chosen').onclick=e=>{
     if(active||creating)return;

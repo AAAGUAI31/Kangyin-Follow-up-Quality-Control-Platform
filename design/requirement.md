@@ -139,9 +139,11 @@ community-followup/
 | -------------------- | ------------------------------------------------------------ | ------------ |
 | `communities`        | `id, name, code`                                             | 社区档案     |
 | `users`              | `id, community_id, role, password_hash`                      | 医护和管理员 |
-| `patients`           | `id, community_id, patient_code, name`                       | 患者档案     |
+| `patients` | `id, patient_code, name` | 全项目唯一编号，累计六次归档随访达标 |
+| `patient_communities` | `patient_id, community_id` | 患者与服务站的多对多关联 |
 | `events`             | `id, name, starts_at, ends_at`                               | 30 多轮活动  |
-| `followup_tasks`     | `id, event_id, patient_id, assigned_user_id, status`         | 每轮计划随访 |
+| `followup_tasks` | `id, event_id, patient_id, community_id, is_shared` | 分站点、活动的随访任务 |
+| `task_doctors` | `task_id, user_id` | 指定医生，站内共享任务按站点授权 |
 | `followup_records`   | `id, kind, staff_id, audio_key, upload_status, duration_seconds` | 每次录音一条记录 |
 | `followup_record_tasks` | `record_id, task_id, sort_order` | 录音与患者任务的唯一关联来源。患者随访按选择顺序关联一至多个任务，团体活动无关联行 |
 | `transcription_jobs` | `id, record_id, status, attempts, lease_until`               | 转录队列     |

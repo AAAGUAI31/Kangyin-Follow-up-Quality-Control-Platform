@@ -1,6 +1,7 @@
 """Ordered participants shared by drafts, follow-up queries and CSV."""
 from fastapi import HTTPException
-from sqlalchemy import select, and_, or_
+from sqlalchemy import select
+from .progress import counts, eligible, TARGET
 from .models import RecordTask, Task, Patient, Record, Community, User
 
 
@@ -37,16 +38,20 @@ def validate_tasks(db, ids, user, lock=False):
         raise HTTPException(422, "请选择患者且不可重复选择")
     q = select(Task, Patient).join(Patient, Patient.id == Task.patient_id).where(Task.id.in_(ids))
     if lock:
-        q = q.order_by(Task.id).with_for_update(of=Task).execution_options(populate_existing=True)
+        # Serialize competing visits across every site/event; read totals AFTER the lock.
+        q = q.order_by(Patient.id).with_for_update(of=Patient).execution_options(populate_existing=True)
     rows = db.execute(q).all()
-    if len(rows) != len(ids) or len({t.event_id for t, p in rows}) != 1:
-        raise HTTPException(422, "请选择同一次活动的有效患者任务")
-    for task, patient in rows:
-        if patient.community_id != user.community_id or (not task.is_shared and task.assigned_user_id != user.id):
+    patients = {p.id: p for t,p in rows}
+    if (len(patients) != len(ids) or len({(t.event_id,t.community_id) for t,p in rows}) != 1):
+        raise HTTPException(422, "请选择同一站点和活动下的不同患者")
+    if user.role != "admin":
+        allowed = db.scalars(select(Task.id).where(Task.id.in_(ids), eligible(user.id, user.community_id))).all()
+        if len(allowed) != len(ids):
             raise HTTPException(403, "无权访问患者任务")
-    conflicts = [f"{p.name}（{p.patient_code}）" for t,p in rows if t.is_shared and t.status == "completed"]
+    totals = dict(db.execute(counts(list(patients))).all())
+    conflicts = [f"{p.name}（{p.patient_code}）" for p in patients.values() if totals.get(p.id, 0) >= TARGET]
     if conflicts:
-        raise HTTPException(409, "本轮随访已完成：" + "、".join(conflicts))
+        raise HTTPException(409, "以下患者已完成六次随访：" + "、".join(conflicts))
     return [t for t,p in rows]
 
 
@@ -57,8 +62,5 @@ def matching_participant(*conditions):
 
 
 def can_read(user):
-    # Every assigned task must be accessible. Shared tasks belong to the recording doctor.
-    return matching_participant() & ~matching_participant(or_(
-        Patient.community_id.is_distinct_from(user.community_id),
-        and_(Task.is_shared.is_(False), Task.assigned_user_id.is_distinct_from(user.id)),
-        and_(Task.is_shared.is_(True), Record.staff_id != user.id)))
+    return ((Record.staff_id == user.id) & matching_participant()
+            & ~matching_participant(~eligible(user.id, user.community_id)))
