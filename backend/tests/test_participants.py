@@ -47,10 +47,14 @@ class JointVisit(unittest.TestCase):
 
     def upload(self, rid):
         data = b"test chunk"
+        async def stream():
+            yield data[:4]
+            yield data[4:]
         request = AsyncMock()
-        request.body.return_value = data
-        asyncio.run(rec.upload_chunk(rid, 0, 0, request, hashlib.sha256(data).hexdigest(),
-                                      self.device, "audio/webm", self.db, self.user))
+        request.stream = stream
+        body = asyncio.run(rec.read_chunk(request))
+        rec.upload_chunk(rid, 0, 0, body, hashlib.sha256(data).hexdigest(),
+                         self.device, "audio/webm", self.db, self.user)
 
     def finish(self, rid):
         body = rec.EndDraft(expected={0:1}, duration_seconds=8)
@@ -59,7 +63,7 @@ class JointVisit(unittest.TestCase):
     @patch.object(rec, "assemble", return_value=("test.mp4", 10, "0"*64))
     def test_sizes(self, assemble):
         db = self.db
-        for n in (1, 2, 5, 20):
+        for n in (1, 2, 3):
             with self.subTest(n=n):
                 ids = [str(i) for i in reversed(range(n))]
                 draft = self.start(task_id="0") if n == 1 else self.start(task_ids=ids)
@@ -88,7 +92,33 @@ class JointVisit(unittest.TestCase):
                 db.query(RecordTask).delete()
                 db.query(Record).delete()
                 db.commit()
-        self.assertEqual(assemble.call_count,4)
+        self.assertEqual(assemble.call_count,3)
+
+    def test_max_three(self):
+        for n in (4, 20):
+            with self.assertRaises(HTTPException) as error:
+                self.start(task_ids=[str(i) for i in range(n)])
+            self.assertEqual(error.exception.status_code, 422)
+        self.assertEqual(self.db.query(Record).count(), 0)
+
+    def test_import_audio(self):
+        import subprocess
+        for ext, mime in (("mp3", "mpeg"), ("m4a", "mp4"), ("wav", "wav"), ("webm", "webm"), ("ogg", "ogg"), ("aac", "aac"), ("flac", "flac")):
+            with self.subTest(ext=ext), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / ("test." + ext)
+                subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1.5", str(path)], check=True)
+                data = path.read_bytes()
+                rid = self.start(task_ids=["0", "1", "2"])["id"]
+                for i, part in enumerate((data[:128], data[128:])):
+                    rec.upload_chunk(rid, 0, i, part, hashlib.sha256(part).hexdigest(),
+                                     self.device, "audio/"+mime, self.db, self.user)
+                body = rec.EndDraft(expected={0:2}, duration_seconds=1)
+                result = rec.finish(rid, body, self.device, self.db, self.user)
+                self.assertEqual(result["duration_seconds"], 2)
+                self.assertEqual(self.db.query(Job).filter_by(record_id=rid).count(), 1)
+                self.db.query(RecordTask).delete()
+                self.db.query(Record).delete()
+                self.db.commit()
 
     def test_single_source(self):
         db = self.db
@@ -248,7 +278,7 @@ class JointVisit(unittest.TestCase):
         self.db.get(Task,"1").event_id="other"
         self.db.get(Task,"2").is_shared=False
         self.db.commit()
-        for ids in ([], ["0","0"], ["0","1"], ["0","2"], ["0","missing"]):
+        for ids in (None, [], ["0","0"], ["0","1"], ["0","2"], ["0","missing"]):
             with self.assertRaises(HTTPException):
                 self.start(task_ids=ids)
         self.assertEqual(self.db.query(Record).count(),0)

@@ -34,6 +34,8 @@ def rosters(db, ids):
 
 
 def validate_tasks(db, ids, user, lock=False):
+    if ids and len(ids) > 3:
+        raise HTTPException(422, "每次随访最多选择 3 名患者")
     if not ids or len(ids) != len(set(ids)):
         raise HTTPException(422, "请选择患者且不可重复选择")
     q = select(Task, Patient).join(Patient, Patient.id == Task.patient_id).where(Task.id.in_(ids))

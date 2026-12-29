@@ -23,10 +23,12 @@ Kangyin FQC helps community care teams record follow-up visits. Reviewers can fi
 
 | 工作场景 | 操作与结果 |
 | --- | --- |
-| 患者随访 | 选择服务站和医生，在同一活动中搜索并勾选一名或多名患者，核对名单并确认所有人同意录音。 |
+| 患者随访 | 选择服务站和医生，在同一活动中搜索并勾选1 至 3 名患者，核对名单并确认所有人同意录音。 |
 | 团体活动 | 在“我们一起玩儿”中选择第 1～5 次活动。同一序号可录多场，每场独立归档，不登记患者名单。 |
 | 中断恢复 | 录音片段先缓存在浏览器，再逐片上传。网络恢复后继续同步。使用原设备、原浏览器和同一医生身份恢复草稿。 |
 | 质控复核 | 按院区、医生、活动或任务状态筛选，查看完整名单、回放录音、核对转录版本并导出 CSV。 |
+
+可直接录音，也可从手机或电脑选择已有音频（如 MP3、M4A、WAV），单个文件上限 512 MB、2 小时。上传后确认归档即可自动排队转录。
 
 每位医生同时只能保留一条未完成的草稿。每次录音最长两小时。关闭页面可能丢失最后几秒，清除浏览器数据会删除未上传的片段。结束时请等待同步完成并确认归档。
 
@@ -49,10 +51,12 @@ When three patients attend a visit together, the clinician records the conversat
 
 | Workflow | What happens |
 | --- | --- |
-| Patient follow-up | Select a site and clinician, choose one or more patients from the same event, review the roster, and confirm that everyone has consented. |
+| Patient follow-up | Select a site and clinician, choose one to three patients from the same event, review the roster, and confirm that everyone has consented. |
 | Group activity | Choose a round from 1 to 5. Each session has its own recording without a patient roster. A round can have multiple sessions. |
 | Interrupted recording | The browser buffers chunks locally and resumes uploads when connectivity returns. Reopen the draft with the same device, browser profile, and clinician. |
 | Quality review | Filter by site, clinician, event, or task status. Review the full roster, play the audio, compare transcript versions, and export CSV. |
+
+Record live or select an audio file such as MP3, M4A or WAV from a phone or computer. Each file can be up to 512 MB and two hours long. Confirm archival to queue transcription.
 
 Each clinician can have one open draft. Sessions can last up to two hours. Closing the page may lose the last few seconds, and clearing site data removes unsent audio. Wait for synchronization and archive confirmation before leaving.
 

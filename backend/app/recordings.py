@@ -1,5 +1,7 @@
 """Resumable drafts shared by patient follow-ups and group activities."""
 import hashlib
+import math
+import wave
 import os
 import re
 import subprocess
@@ -115,26 +117,36 @@ def detail(record_id: str, db: Session = Depends(db_session), user: User = Depen
     return describe(db, get_own(db, record_id, user))
 
 
+async def read_chunk(request: Request) -> bytearray:
+    # Finish network I/O before opening a transaction or locking a draft.
+    body = bytearray()
+    async for part in request.stream():
+        if len(body) + len(part) > 32 * 1024 * 1024:
+            raise HTTPException(413, "片段为空或超过 32 MB")
+        body.extend(part)
+    if not body:
+        raise HTTPException(413, "片段为空或超过 32 MB")
+    return body
+
+
 @router.put("/{record_id}/segments/{segment_no}/{chunk_no}")
-async def upload_chunk(record_id: str, segment_no: int, chunk_no: int, request: Request,
+def upload_chunk(record_id: str, segment_no: int, chunk_no: int, body: bytearray = Depends(read_chunk),
     x_content_sha256: str = Header(...), x_device_id: str = Header(...),
     x_audio_mime: str = Header(...), db: Session = Depends(db_session),
     user: User = Depends(current_user)):
-    record = get_writable(db, record_id, user, x_device_id)
-    record = db.scalar(select(Record).where(Record.id == record_id).with_for_update().execution_options(populate_existing=True))
-    if record.draft_state not in ("draft", "ending"):
-        raise HTTPException(409, "录音已结束")
     if not (0 <= segment_no < 100 and 0 <= chunk_no < 3000):
         raise HTTPException(422, "片段序号无效")
     if not re.fullmatch(r"[a-fA-F0-9]{64}", x_content_sha256):
         raise HTTPException(422, "SHA-256 无效")
-    if x_audio_mime.split(";", 1)[0] not in ("audio/webm", "audio/mp4", "audio/ogg"):
+    if x_audio_mime.split(";", 1)[0] not in ("audio/webm", "audio/mp4", "audio/ogg", "audio/mpeg",
+                                               "audio/wav", "audio/aac", "audio/flac", "audio/amr", "audio/3gpp"):
         raise HTTPException(415, "不支持的录音格式")
-    body = await request.body()
-    if not body or len(body) > 32 * 1024 * 1024:
-        raise HTTPException(413, "片段为空或超过 32 MB")
     digest = hashlib.sha256(body).hexdigest()
     if digest != x_content_sha256.lower(): raise HTTPException(422, "片段校验失败")
+    get_writable(db, record_id, user, x_device_id)
+    record = db.scalar(select(Record).where(Record.id == record_id).with_for_update().execution_options(populate_existing=True))
+    if record.draft_state not in ("draft", "ending"):
+        raise HTTPException(409, "录音已结束")
     existing = db.scalar(select(AudioChunk).where(AudioChunk.record_id == record_id,
         AudioChunk.segment_no == segment_no, AudioChunk.chunk_no == chunk_no))
     if existing:
@@ -181,6 +193,7 @@ def assemble(record, chunks):
     with tempfile.TemporaryDirectory(prefix="followup-merge-", dir=storage.root) as folder:
         root = Path(folder)
         wavs = []
+        frames = 0
         for segment_no in sorted(groups):
             ordered = sorted(groups[segment_no], key=lambda item: item.chunk_no)
             source = root / f"{segment_no}.source"
@@ -190,11 +203,20 @@ def assemble(record, chunks):
                         for block in iter(lambda: part.read(1024 * 1024), b""):
                             output.write(block)
             wav = root / f"{segment_no}.wav"
-            result = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(source),
+            result = subprocess.run(["ffmpeg", "-nostdin", "-v", "error",
+                "-protocol_whitelist", "file", "-format_whitelist", "mov,mp3,wav,matroska,ogg,aac,flac,amr",
+                "-i", str(source), "-map", "0:a:0", "-vn", "-t", str(7201 - frames / 16000),
                 "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)],
                 capture_output=True, text=True, timeout=900)
-            if result.returncode: raise HTTPException(422, "录音片段无法合成：" + result.stderr[-300:])
+            if result.returncode: raise HTTPException(422, "无法读取音频，请检查文件或转换为 MP3、M4A 后重试")
+            with wave.open(str(wav), "rb") as decoded:
+                frames += decoded.getnframes()
+            if frames > 7200 * 16000:
+                raise HTTPException(422, "音频时长不能超过 2 小时")
             wavs.append(wav)
+        if not frames:
+            raise HTTPException(422, "音频没有可播放的内容")
+        record.duration_seconds = math.ceil(frames / 16000)
         listing = root / "files.txt"
         listing.write_text("".join(f"file '{wav}'\n" for wav in wavs), encoding="utf-8")
         output = root / "final.m4a"
@@ -237,7 +259,7 @@ def finish(record_id: str, body: EndDraft, x_device_id: str = Header(...),
     key, size, digest = assemble(record, chunks)
     record.audio_key = key; record.audio_bytes = size; record.audio_sha256 = digest
     record.audio_mime = "audio/mp4"; record.upload_status = "uploaded"
-    record.completed_at = now(); record.duration_seconds = body.duration_seconds
+    record.completed_at = now()
     record.note = body.note; record.draft_state = "finalized"
     db.add(Job(record_id=record.id, status="queued"))
     db.add(Audit(user_id=user.id, action="finish_recording", target_id=record.id))

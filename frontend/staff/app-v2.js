@@ -22,7 +22,9 @@
   }
   function togglePatient(id){
     if(active||creating||!tasks.find(t=>t.id===id)?.remaining_visits)return;
-    if(chosen.has(id))chosen.delete(id);else chosen.add(id);
+    if(chosen.has(id))chosen.delete(id);
+    else if(chosen.size<3)chosen.add(id);
+    else return;
     $('consentConfirmed').checked=false;
     render();
   }
@@ -61,16 +63,16 @@
     $('patientList').innerHTML=visible.map(t=>{
       const checked=chosen.has(t.id), done=!t.remaining_visits;
       const segments=Array.from({length:t.required_visits},(_,i)=>`<i class="${i<t.completed_visits?'filled':''}"></i>`).join('');
-      return `<button type="button" class="patient ${t.progress_status} ${checked?'active':''}" role="checkbox" aria-checked="${checked}" ${locked||done?'disabled':''} data-id="${api.esc(t.id)}">
+      return `<button type="button" class="patient ${t.progress_status} ${checked?'active':''}" role="checkbox" aria-checked="${checked}" ${locked||done||(!checked&&chosen.size>=3)?'disabled':''} data-id="${api.esc(t.id)}">
         <span class="avatar" aria-hidden="true">${done?'✓':checked?'☑':'☐'}</span>
         <span class="person"><span><b>${api.esc(t.patient_name)}</b><b class="vcount">${t.completed_visits} / ${t.required_visits} 次</b></span>
         <span class="pmeta">${api.esc(t.patient_code)}${events.size>1?' · '+api.esc(t.event_name):''}</span>
         <span><span class="segments" aria-hidden="true">${segments}</span><span class="vleft">${done?'已达标':t.completed_visits?'剩余 '+t.remaining_visits+' 次':'未开始'}</span></span></span></button>`;
     }).join('')||'<p class="tiny">没有符合条件的患者</p>';
-    $('chosen').innerHTML=people.length?`<strong>已选择 ${people.length} 名患者</strong> ${locked?'':'<button type="button" data-clear>清空</button>'}<br>`+
+    $('chosen').innerHTML=people.length?`<strong>已选择 ${people.length} / 3 名患者</strong> ${locked?'':'<button type="button" data-clear>清空</button>'}<br>`+
       people.map(p=>`<button type="button" data-id="${api.esc(p.task_id||p.id)}" ${locked?'disabled':''}>${api.esc(labels([p]))}${!locked?' · 第 '+(p.completed_visits+1)+' 次':''}${locked?'':' ×'}</button>`).join(''):'请选择患者';
-    $('begin').disabled=!doctor||locked||(group?!$('groupRound').value:!chosen.size);
-    for(const id of ['center','clinic','doctor','patientMode','groupMode'])$(id).disabled=creating;
+    $('pickAudio').disabled=$('begin').disabled=!doctor||locked||(group?!$('groupRound').value:!chosen.size);
+    for(const id of ['center','clinic','doctor','patientMode','groupMode','groupRound','consentConfirmed'])$(id).disabled=creating;
   }
   let doctorRequest=0;
   async function selectDoctor(){
@@ -102,13 +104,13 @@
     await selectClinic();
   }
   async function selectClinic(){localStorage.setItem('followup_clinic',$('clinic').value);const doctors=directory.doctors.filter(d=>d.community_id===$('clinic').value);$('doctor').innerHTML='<option value="">请选择医生</option>'+doctors.map(d=>`<option value="${api.esc(d.id)}">${api.esc(d.name)}</option>`).join('');const saved=localStorage.getItem('followup_doctor');$('doctor').value=doctors.some(d=>d.id===saved)?saved:'';await selectDoctor()}
-  function showResume(draft){active=draft;mode=draft.kind;resetSelection(draft.task_ids);const same=draft.device_id===deviceId;$('resumeDescription').textContent=`${draft.kind==='group'?'第 '+draft.group_round+' 次团体活动':'患者随访 · '+labels(draft.patients)}，创建于 ${new Date(draft.created_at).toLocaleString('zh-CN')}。`+(same?'已上传片段保存在服务器，可继续录音。':'此草稿在另一设备创建，请回原设备处理。');$('resumeContinue').disabled=!same;$('resumeAbandon').disabled=!same;$('resumeOverlay').classList.add('show');render()}
+  function showResume(draft){active=draft;mode=draft.kind;resetSelection(draft.task_ids);const same=draft.device_id===deviceId,imported=oldMeta(draft.id)?.fileCount;$('resumeContinue').textContent=imported?'继续上传':'继续录音';$('resumeDescription').textContent=`${draft.kind==='group'?'第 '+draft.group_round+' 次团体活动':'患者随访 · '+labels(draft.patients)}，创建于 ${new Date(draft.created_at).toLocaleString('zh-CN')}。`+(same?(imported?'可继续同步音频并归档。':'已上传片段保存在服务器，可继续录音。'):'此草稿在另一设备创建，请回原设备处理。');$('resumeContinue').disabled=!same;$('resumeAbandon').disabled=!same;$('resumeOverlay').classList.add('show');render()}
   async function hash(blob){const bytes=await crypto.subtle.digest('SHA-256',await blob.arrayBuffer());return [...new Uint8Array(bytes)].map(v=>v.toString(16).padStart(2,'0')).join('')}
   async function syncAll(){
-    if(!active||!navigator.onLine)return;
+    if(!active)return;if(!navigator.onLine){$('reviewSync').textContent='当前离线，联网后可继续上传';return false}
     if(syncPromise){const succeeded=await syncPromise;return succeeded&&(await localChunks(active.id)).length?syncAll():succeeded}
     syncPromise=(async()=>{
-      try{let pending;while((pending=await localChunks(active.id)).length){for(const item of pending){await api.request(`/recordings/${active.id}/segments/${item.segment}/${item.index}`,{method:'PUT',headers:{'X-Content-SHA256':item.hash,'X-Device-ID':deviceId,'X-Audio-Mime':item.mime},body:item.blob});await dropChunk(item.key)}}const status=await api.request('/recordings/'+active.id);$('syncState').textContent=`已同步 ${status.chunks.length} 个片段到服务器`;$('reviewSync').textContent=$('syncState').textContent;return true}
+      try{let pending;while((pending=await localChunks(active.id)).length){for(const item of pending){await api.request(`/recordings/${active.id}/segments/${item.segment}/${item.index}`,{method:'PUT',headers:{'X-Content-SHA256':item.hash||await hash(item.blob),'X-Device-ID':deviceId,'X-Audio-Mime':item.mime},body:item.blob});await dropChunk(item.key);if(meta?.fileCount)$('reviewSync').textContent='已上传 '+(item.index+1)+' / '+meta.fileCount+' 个片段'}}const status=await api.request('/recordings/'+active.id);$('syncState').textContent=`已同步 ${status.chunks.length} 个片段到服务器`;$('reviewSync').textContent=$('syncState').textContent;return true}
       catch(error){$('syncState').textContent='网络异常，片段保存在本机：'+error.message;$('reviewSync').textContent=$('syncState').textContent;return false}
       finally{syncPromise=null}
     })();
@@ -127,16 +129,60 @@
     timer=setInterval(()=>{const seconds=elapsedBase+(recorder?.state==='recording'?Math.floor((Date.now()-started)/1000):0);$('clock').textContent=format(seconds);if(meta&&seconds>meta.duration){meta.duration=seconds;saveMeta()}if(seconds>=7200&&recorder?.state!=='inactive')$('finish').click()},1000);
     $('recordIdentity').textContent=identity();$('recState').textContent='● 正在录音';$('orb').classList.add('recording');stage('recordPage');
   }
-  async function create(){
+  let previewURL=null;
+  function clearPreview(){
+    const audio=$('filePreview');
+    audio.pause();audio.removeAttribute('src');audio.load();audio.classList.add('hidden');
+    if(previewURL)URL.revokeObjectURL(previewURL);
+    previewURL=null;
+    $('redo').textContent='继续录音';
+  }
+  function reviewFile(file){
+    clearPreview();
+    stage('review');
+    $('reviewIdentity').textContent=identity();
+    $('reviewTime').textContent='已选音频 · '+meta.fileName+' · '+(meta.fileSize/1048576).toFixed(1)+' MB';
+    $('notes').value=meta.note||'';
+    $('redo').textContent='放弃本次上传';
+    $('reviewSync').textContent='正在同步音频…';
+    if(file){
+      const audio=$('filePreview');
+      previewURL=URL.createObjectURL(file);
+      audio.src=previewURL;audio.classList.remove('hidden');
+    }
+    syncAll();
+  }
+  const audioTypes={mp3:'mpeg',m4a:'mp4',mp4:'mp4',wav:'wav',aac:'aac',ogg:'ogg',opus:'ogg',webm:'webm',flac:'flac',amr:'amr','3gp':'3gpp'};
+  async function importFile(file,mime){
+    const size=4*1024*1024,id=active.id;
+    meta.fileCount=Math.ceil(file.size/size);
+    meta.fileName=file.name;meta.fileSize=file.size;meta.nextSegment=1;saveMeta();
+    // A transaction stores all slices or none. Never finalize an interrupted prefix.
+    await storeOp(true,store=>{
+      for(let index=0;index<meta.fileCount;index++){
+        const blob=file.slice(index*size,(index+1)*size,mime);
+        store.put({key:id+':0:'+index,recordId:id,segment:0,index,mime,blob});
+      }
+    });
+    reviewFile(file);
+  }
+  async function create(file=null){
+    let mime;
+    if(file){
+      const ext=file.name.split('.').pop().toLowerCase();
+      if(!Object.hasOwn(audioTypes,ext)||file.type.startsWith('video/')&&ext!=='webm')return alert('请选择 MP3、M4A、WAV 等音频文件。');
+      if(!file.size||file.size>512*1024*1024)return alert('文件不能为空或超过 512 MB。');
+      mime='audio/'+audioTypes[ext];
+    }
     if(!$('consentConfirmed').checked)return alert('请先确认已取得录音授权。');
     if(creating||active)return;creating=true;render();
-    try{active=await api.request('/recordings/draft',{method:'POST',body:JSON.stringify({kind:mode,task_ids:mode==='patient'?[...chosen]:null,group_round:mode==='group'?Number($('groupRound').value):null,consent_confirmed:true,device_id:deviceId})});meta={recordId:active.id,mode,duration:0,nextSegment:0,wantFinish:false,note:''};saveMeta();await startMic();render()}
-    catch(error){alert('无法开始录音：'+error.message);if(active)showResume(active)}
+    try{active=await api.request('/recordings/draft',{method:'POST',body:JSON.stringify({kind:mode,task_ids:mode==='patient'?[...chosen]:null,group_round:mode==='group'?Number($('groupRound').value):null,consent_confirmed:true,device_id:deviceId})});meta={recordId:active.id,mode,duration:0,nextSegment:0,wantFinish:false,note:''};saveMeta();if(file)await importFile(file,mime);else await startMic();render()}
+    catch(error){alert((file?'无法导入音频，请检查文件和设备剩余空间：':'无法开始录音：')+error.message);if(active)showResume(active)}
     finally{creating=false;render();if(!active)refreshProgress()}
   }
   async function submit(){
-    if(!active||!meta)return;meta.wantFinish=true;meta.note=$('notes').value.trim();saveMeta();$('submit').disabled=true;$('submit').textContent='正在同步并归档…';
-    try{await syncAll();if((await localChunks(active.id)).length)throw Error('还有片段仅在本机，请联网后重试');const status=await api.request('/recordings/'+active.id),expected={};for(const c of status.chunks)expected[c.segment]=Math.max(expected[c.segment]||0,c.index+1);await api.request(`/recordings/${active.id}/finish`,{method:'POST',headers:{'X-Device-ID':deviceId},body:JSON.stringify({expected,duration_seconds:Math.max(1,meta.duration),note:meta.note})});const id=active.id;localStorage.removeItem(pendingKey(id));meta=null;active=null;$('doneDetails').textContent=`记录编号 ${id} · 已上传并等待转录`;resetSelection();stage('done');render();
+    if(!active||!meta||$('submit').disabled)return;$('redo').disabled=true;meta.wantFinish=true;meta.note=$('notes').value.trim();saveMeta();$('submit').disabled=true;$('submit').textContent='正在同步并归档…';
+    try{await syncAll();if((await localChunks(active.id)).length)throw Error('还有片段仅在本机，请联网后重试');const status=await api.request('/recordings/'+active.id),expected=meta.fileCount?{0:meta.fileCount}:{};if(!meta.fileCount)for(const c of status.chunks)expected[c.segment]=Math.max(expected[c.segment]||0,c.index+1);await api.request(`/recordings/${active.id}/finish`,{method:'POST',headers:{'X-Device-ID':deviceId},body:JSON.stringify({expected,duration_seconds:Math.max(1,meta.duration),note:meta.note})});const id=active.id;localStorage.removeItem(pendingKey(id));clearPreview();meta=null;active=null;$('doneDetails').textContent=`记录编号 ${id} · 已上传并等待转录`;resetSelection();stage('done');render();
       if(mode==='patient'){
         const request=doctorRequest;
         tasks=[];render();
@@ -145,10 +191,10 @@
           if(request===doctorRequest){tasks=available;render()}
         }catch{alert('录音已归档，任务列表更新失败，请重新选择医生。')}
       }}
-    catch(error){$('reviewSync').textContent='待同步：'+error.message}
-    finally{$('submit').disabled=false;$('submit').textContent='结束并归档'}
+    catch(error){$('reviewSync').textContent=(error.status===422?'无法归档：':'待同步：')+error.message}
+    finally{$('redo').disabled=false;$('submit').disabled=false;$('submit').textContent='结束并归档'}
   }
-  async function abandon(){if(!active||!confirm('确定放弃这条录音？已保存的片段也会删除。'))return;await api.request(`/recordings/${active.id}/abandon`,{method:'POST',headers:{'X-Device-ID':deviceId}});if(recorder&&recorder.state!=='inactive'){recorder.onstop=null;recorder.ondataavailable=null;recorder.stop()}stream?.getTracks().forEach(t=>t.stop());clearInterval(timer);for(const item of await localChunks(active.id))await dropChunk(item.key);localStorage.removeItem(pendingKey(active.id));active=null;resetSelection();meta=null;recorder=null;$('resumeOverlay').classList.remove('show');stage('selection');render()}
+  async function abandon(){if(!active||!confirm('确定放弃这条录音？已保存的片段也会删除。'))return;await api.request(`/recordings/${active.id}/abandon`,{method:'POST',headers:{'X-Device-ID':deviceId}});if(recorder&&recorder.state!=='inactive'){recorder.onstop=null;recorder.ondataavailable=null;recorder.stop()}stream?.getTracks().forEach(t=>t.stop());clearInterval(timer);for(const item of await localChunks(active.id))await dropChunk(item.key);localStorage.removeItem(pendingKey(active.id));clearPreview();$('notes').value='';active=null;resetSelection();meta=null;recorder=null;$('resumeOverlay').classList.remove('show');stage('selection');render()}
   $('center').innerHTML='<option value="">请选择卫生服务中心</option>'+centerNames.map(name=>`<option value="${api.esc(name)}">${api.esc(name==='演示'?'演示社区':name)}</option>`).join('');
   const savedSite=directory.communities.find(c=>c.id===localStorage.getItem('followup_clinic'));
   $('center').value=savedSite?centerOf(savedSite):'';
@@ -176,7 +222,16 @@
   }
   setInterval(refreshProgress,30000);
   window.addEventListener('focus',refreshProgress);
-  $('groupRound').onchange=render;$('patientSearch').oninput=render;$('patientList').onclick=e=>{const b=e.target.closest('[data-id]');if(b)togglePatient(b.dataset.id)};$('begin').onclick=create;
+  $('groupRound').onchange=render;$('patientSearch').oninput=render;$('patientList').onclick=e=>{const b=e.target.closest('[data-id]');if(b)togglePatient(b.dataset.id)};$('begin').onclick=()=>create();
+  $('pickAudio').onclick=()=>{
+    if(!$('consentConfirmed').checked)return alert('请先确认已取得录音授权。');
+    $('audioFile').value='';$('audioFile').click();
+  };
+  $('audioFile').onchange=()=>{
+    const file=$('audioFile').files[0];
+    $('audioFile').value='';
+    if(file&&!$('pickAudio').disabled)create(file);
+  };
   $('chosen').onclick=e=>{
     if(active||creating)return;
     if(e.target.closest('[data-clear]')){resetSelection();render();return}
@@ -184,9 +239,9 @@
   };
   $('pause').onclick=()=>{if(!recorder)return;if(recorder.state==='recording'){elapsedBase+=Math.floor((Date.now()-started)/1000);recorder.pause();$('pause').textContent='▶ 继续';$('recState').textContent='已暂停';$('orb').classList.remove('recording')}else if(recorder.state==='paused'){recorder.resume();started=Date.now();$('pause').textContent='Ⅱ 暂停';$('recState').textContent='● 正在录音';$('orb').classList.add('recording')}};
   $('finish').onclick=()=>{if(!recorder||recorder.state==='inactive')return;meta.duration=elapsedBase+(recorder.state==='recording'?Math.floor((Date.now()-started)/1000):0);saveMeta();stopping=true;clearInterval(timer);recorder.stop()};
-  $('cancel').onclick=()=>abandon().catch(e=>alert(e.message));$('submit').onclick=submit;$('redo').onclick=()=>{meta.wantFinish=false;saveMeta();startMic().catch(e=>alert(e.message))};
+  $('cancel').onclick=()=>abandon().catch(e=>alert(e.message));$('submit').onclick=submit;$('redo').onclick=()=>{if(meta.fileCount)return abandon().catch(e=>alert(e.message));meta.wantFinish=false;saveMeta();startMic().catch(e=>alert(e.message))};
   $('home').onclick=()=>{resetSelection();$('consentConfirmed').checked=false;$('notes').value='';stage('selection');render()};
-  $('resumeContinue').onclick=async()=>{$('resumeOverlay').classList.remove('show');meta=oldMeta(active.id);if(!meta||meta.recordId!==active.id)meta={recordId:active.id,mode:active.kind,duration:0,nextSegment:0,wantFinish:false,note:''};const cached=await localChunks(active.id);meta.nextSegment=Math.max(meta.nextSegment,...active.chunks.map(c=>c.segment+1),...cached.map(c=>c.segment+1),0);saveMeta();if(meta.wantFinish){$('notes').value=meta.note||'';stage('review');$('reviewIdentity').textContent=identity();$('reviewTime').textContent='累计录音：'+format(meta.duration);await submit()}else await startMic().catch(e=>alert(e.message))};
+  $('resumeContinue').onclick=async()=>{$('resumeOverlay').classList.remove('show');meta=oldMeta(active.id);if(!meta||meta.recordId!==active.id)meta={recordId:active.id,mode:active.kind,duration:0,nextSegment:0,wantFinish:false,note:''};if(meta.fileCount){reviewFile();if(meta.wantFinish)await submit();return}const cached=await localChunks(active.id);meta.nextSegment=Math.max(meta.nextSegment,...active.chunks.map(c=>c.segment+1),...cached.map(c=>c.segment+1),0);saveMeta();if(meta.wantFinish){$('notes').value=meta.note||'';stage('review');$('reviewIdentity').textContent=identity();$('reviewTime').textContent='累计录音：'+format(meta.duration);await submit()}else await startMic().catch(e=>alert(e.message))};
   $('resumeLater').onclick=()=>{$('resumeOverlay').classList.remove('show');stage('selection');render()};$('resumeAbandon').onclick=()=>abandon().catch(e=>alert(e.message));
   window.addEventListener('online',()=>syncAll().then(()=>{if(meta?.wantFinish)submit()}));
   document.addEventListener('visibilitychange',()=>{if(document.hidden&&recorder?.state==='recording')recorder.requestData()});
