@@ -88,6 +88,13 @@ class Record(Base):
     note: Mapped[str | None] = mapped_column(Text)
     idempotency_key: Mapped[str | None] = mapped_column(String(120), unique=True)
 
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    audio_floor: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    selected_version: Mapped[int | None] = mapped_column(Integer)
+    history: Mapped[list | None] = mapped_column(JSON)
+
 class RecordTask(Base):
     __tablename__ = "followup_record_tasks"
     __table_args__ = (UniqueConstraint("record_id", "sort_order"),)

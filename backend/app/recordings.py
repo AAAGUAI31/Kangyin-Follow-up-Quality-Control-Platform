@@ -56,7 +56,7 @@ def describe(db, record):
 
 def get_own(db, record_id, user, device_id=None):
     record = db.get(Record, record_id)
-    if not record or (user.role != "admin" and record.staff_id != user.id):
+    if not record or record.deleted_at or (user.role != "admin" and record.staff_id != user.id):
         raise HTTPException(404, "录音不存在")
     if record.kind == "patient" and user.role != "admin" and not db.scalar(
             select(Record.id).where(Record.id == record.id, can_read(user))):
@@ -259,7 +259,7 @@ def finish(record_id: str, body: EndDraft, x_device_id: str = Header(...),
     key, size, digest = assemble(record, chunks)
     record.audio_key = key; record.audio_bytes = size; record.audio_sha256 = digest
     record.audio_mime = "audio/mp4"; record.upload_status = "uploaded"
-    record.completed_at = now()
+    record.archived_at = record.completed_at = now()
     record.note = body.note; record.draft_state = "finalized"
     db.add(Job(record_id=record.id, status="queued"))
     db.add(Audit(user_id=user.id, action="finish_recording", target_id=record.id))
@@ -278,21 +278,21 @@ def recording_audio(record_id: str, db: Session = Depends(db_session), user: Use
 
 @router.get("/{record_id}/transcript")
 def recording_transcript(record_id: str, db: Session = Depends(db_session), user: User = Depends(current_user)):
-    get_own(db, record_id, user)
+    record = get_own(db, record_id, user)
     return [{"version": row.version, "full_text": row.full_text, "created_at": row.created_at}
-            for row in db.scalars(select(Transcript).where(Transcript.record_id == record_id)
-                                  .order_by(Transcript.version.desc()))]
+            for row in db.scalars(select(Transcript).where(Transcript.record_id == record_id, Transcript.version > record.audio_floor)
+                                  .order_by((Transcript.version == record.selected_version).desc(), Transcript.version.desc()))]
 
 
 @router.get("")
 def group_records(community_id: str | None = None, group_round: int | None = None,
     db: Session = Depends(db_session), user: User = Depends(admin)):
     query = select(Record, Community, User).join(Community, Record.community_id == Community.id).join(
-        User, Record.staff_id == User.id).where(Record.kind == "group")
+        User, Record.staff_id == User.id).where(Record.kind == "group", Record.deleted_at.is_(None))
     if community_id: query = query.where(Record.community_id == community_id)
     if group_round: query = query.where(Record.group_round == group_round)
     result = []
-    for record, community, doctor in db.execute(query.order_by(Record.created_at.desc()).limit(1000)):
+    for record, community, doctor in db.execute(query.order_by(Record.completed_at.desc().nullslast())):
         job = db.scalar(select(Job).where(Job.record_id == record.id).order_by(Job.created_at.desc()))
         result.append({"id": record.id, "community_id": community.id,
             "community_name": community.name, "doctor_name": doctor.display_name,

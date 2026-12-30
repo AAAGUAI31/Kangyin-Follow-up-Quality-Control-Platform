@@ -21,12 +21,16 @@ from .participants import link_tasks, rosters, matching_participant, can_read, f
 app = FastAPI(title="社区随访录音与转录系统", version="1.0")
 from .recordings import router as recording_router
 app.include_router(recording_router)
+from .remote_asr import router as remote_router
+app.include_router(remote_router)
+from .archive import router as archive_router
+app.include_router(archive_router)
 
 def audit(db, user, action, target=None):
     db.add(Audit(user_id=user.id if user else None, action=action, target_id=target))
 
 def allowed(db, user, record):
-    if record.kind != "patient":
+    if record.deleted_at or record.kind != "patient":
         raise HTTPException(404, "随访记录不存在")
     if user.role != "admin" and not db.scalar(select(Record.id).where(Record.id == record.id, can_read(user))):
         raise HTTPException(403, "无权访问此记录")
@@ -291,6 +295,7 @@ def create_followup(body: CreateRecord, idempotency_key: str | None = Header(def
     if not task: raise HTTPException(404, "任务不存在")
     if idempotency_key:
         old = db.scalar(select(Record).where(Record.idempotency_key == idempotency_key))
+        if old and old.deleted_at: raise HTTPException(409, "记录已删除")
         if old:
             if old.staff_id != user.id or rosters(db, [old.id])[old.id]["task_ids"] != [task.id]: raise HTTPException(409, "幂等键已用于其他记录")
             return record_data(db, old)
@@ -327,13 +332,13 @@ def finalize(record_id: str, body: Finalize, db: Session = Depends(db_session), 
     if record.upload_status != "uploaded": raise HTTPException(409, "录音尚未上传")
     if record.completed_at: return record_data(db, record)
     validate_tasks(db, [task.id], user, lock=True)
-    record.completed_at = now(); record.duration_seconds = body.duration_seconds; record.note = body.note
+    record.archived_at = record.completed_at = now(); record.duration_seconds = body.duration_seconds; record.note = body.note
     db.add(Job(record_id=record.id, status="queued")); audit(db, user, "finalize", record.id); db.commit()
     return record_data(db, record)
 
 @app.get("/api/v1/followups")
 def followups(event_id: str | None = None, community_id: str | None = None, status: str | None = None, search: str = "", page: int = 1, page_size: int = 50, db: Session = Depends(db_session), user: User = Depends(current_user)):
-    q = select(Record, Task, Patient, Community, Event, User).select_from(Record).join(Task, Task.id == first_task_id()).join(Patient, Task.patient_id == Patient.id).join(Community, Task.community_id == Community.id).join(Event, Task.event_id == Event.id).outerjoin(User, Record.staff_id == User.id)
+    q = select(Record, Task, Patient, Community, Event, User).where(Record.deleted_at.is_(None)).select_from(Record).join(Task, Task.id == first_task_id()).join(Patient, Task.patient_id == Patient.id).join(Community, Task.community_id == Community.id).join(Event, Task.event_id == Event.id).outerjoin(User, Record.staff_id == User.id)
     if user.role != "admin":
         q = q.where(can_read(user))
     elif community_id: q = q.where(Task.community_id == community_id)
@@ -341,7 +346,7 @@ def followups(event_id: str | None = None, community_id: str | None = None, stat
     if status: q = q.where(Record.upload_status == status)
     if search: q = q.where(matching_participant(Patient.name.icontains(search, autoescape=True) | Patient.patient_code.icontains(search, autoescape=True)))
     count = db.scalar(select(func.count()).select_from(q.subquery()))
-    rows = db.execute(q.order_by(Record.created_at.desc(), Record.id).offset((max(page,1)-1)*min(page_size,100)).limit(min(page_size,100))).all()
+    rows = db.execute(q.order_by(Record.completed_at.desc().nullslast(), Record.id).offset((max(page,1)-1)*min(page_size,100)).limit(min(page_size,100))).all()
     ids = [r.id for r, *_ in rows]
     members = rosters(db, ids)
     jobs = {}
@@ -360,7 +365,7 @@ def export_followups(event_id: str | None = None, community_id: str | None = Non
         text = str(value if value is not None else "")
         return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
     latest = select(Transcript.record_id, func.max(Transcript.version).label("version")).group_by(Transcript.record_id).subquery()
-    q = select(Record, Task, Patient, Community, Event, User, Transcript).select_from(Record).join(Task, Task.id == first_task_id()).join(Patient, Task.patient_id == Patient.id).join(Community, Task.community_id == Community.id).join(Event, Task.event_id == Event.id).outerjoin(User, Record.staff_id == User.id).outerjoin(latest, latest.c.record_id == Record.id).outerjoin(Transcript, (Transcript.record_id == latest.c.record_id) & (Transcript.version == latest.c.version))
+    q = select(Record, Task, Patient, Community, Event, User, Transcript).select_from(Record).join(Task, Task.id == first_task_id()).join(Patient, Task.patient_id == Patient.id).join(Community, Task.community_id == Community.id).join(Event, Task.event_id == Event.id).outerjoin(User, Record.staff_id == User.id).outerjoin(latest, latest.c.record_id == Record.id).outerjoin(Transcript, (Transcript.record_id == latest.c.record_id) & (Transcript.version == func.coalesce(Record.selected_version, latest.c.version)) & (Transcript.version > Record.audio_floor)).where(Record.deleted_at.is_(None))
     if event_id: q = q.where(Event.id == event_id)
     if community_id: q = q.where(Community.id == community_id)
     filters = []
@@ -379,7 +384,7 @@ def export_followups(event_id: str | None = None, community_id: str | None = Non
     jobs = {}
     for job in db.scalars(select(Job).order_by(Job.created_at)):
         jobs[job.record_id] = job
-    rows = db.execute(q.order_by(Record.created_at.desc(), Record.id)).all()
+    rows = db.execute(q.order_by(Record.completed_at.desc().nullslast(), Record.id)).all()
     members = rosters(db, [row[0].id for row in rows])
     for record, task, patient, community, event, doctor, transcript in rows:
         patients = members[record.id]["patients"]
@@ -413,13 +418,13 @@ def transcript(record_id: str, db: Session = Depends(db_session), user: User = D
     record = db.get(Record, record_id)
     if not record: raise HTTPException(404, "记录不存在")
     allowed(db, user, record)
-    rows = db.scalars(select(Transcript).where(Transcript.record_id == record_id).order_by(Transcript.version.desc())).all()
+    rows = db.scalars(select(Transcript).where(Transcript.record_id == record_id, Transcript.version > record.audio_floor).order_by((Transcript.version == record.selected_version).desc(), Transcript.version.desc())).all()
     return [{"version": t.version, "full_text": t.full_text, "segments": t.segments, "model_version": t.model_version, "language": t.language, "created_at": t.created_at} for t in rows]
 
 @app.post("/api/v1/followups/{record_id}/retry-transcription")
 def retry_transcription(record_id: str, db: Session = Depends(db_session), user: User = Depends(admin)):
-    record = db.get(Record, record_id)
-    if not record or not record.completed_at: raise HTTPException(404, "已提交记录不存在")
+    record = db.get(Record, record_id, with_for_update=True)
+    if not record or record.deleted_at or not record.completed_at: raise HTTPException(404, "已提交记录不存在")
     active = db.scalar(select(Job).where(Job.record_id == record_id, Job.status.in_(["queued", "processing", "retry_wait"])))
     if active: raise HTTPException(409, "转录任务正在进行")
     db.add(Job(record_id=record_id, status="queued")); audit(db, user, "retry_transcription", record_id); db.commit()

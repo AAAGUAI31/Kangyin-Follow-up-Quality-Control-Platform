@@ -2,6 +2,12 @@
   'use strict';
   const api=FollowupAPI,$=id=>document.getElementById(id);
   await api.login('admin');
+  setupArchive(load);
+  function archiveActions(r){
+    if(!r.completed_at)return '';
+    const id=api.esc(r.id);
+    return `<div class="arcActions"><button class="linkbtn" data-edit="${id}">编辑</button><button class="linkbtn" data-version="${id}">版本</button><button class="linkbtn" data-trash="${id}">删除</button></div>`;
+  }
   let [events,communities]=await Promise.all([api.request('/events'),api.request('/communities')]);
   const eventFilter=document.createElement('select'); eventFilter.id='eventFilter';
   document.querySelector('.filters').prepend(eventFilter);
@@ -19,6 +25,37 @@
   const fmt=s=>s?new Date(s).toLocaleString('zh-CN',{hour12:false}):'—';
   const stats=VisitStats, esc=api.esc;
   let history=[], timelines=new Map();
+  const monitor=document.createElement('section');
+  monitor.className='panel';
+  monitor.setAttribute('aria-live','polite');
+  $('overview').before(monitor);
+  async function refreshAsr(){
+    try{
+      const {counts:c,overdue}=await api.request('/dashboard/asr');
+      const waiting=(c.queued||0)+(c.retry_wait||0);
+      monitor.innerHTML='<strong>录音转录</strong>　等待 '+waiting+'　转录中 '+(c.processing||0)+'　完成 '+(c.completed||0)+'　失败 '+(c.failed||0);
+      if(overdue.length){
+        const list=document.createElement('details');
+        list.innerHTML='<summary style="cursor:pointer;color:#a74409;margin-top:10px">'+overdue.length+' 条录音超过 24 小时未完成转录 · 查看详情</summary>';
+        for(const row of overdue){
+          const button=document.createElement('button');
+          button.className='ghost';
+          button.textContent=(row.kind==='group'?'团体活动':'患者随访')+' · '+fmt(row.since)+' 入队 · '+row.id;
+          button.onclick=async()=>{
+            try{
+              if(row.kind==='group'){
+                groupRows=await api.request('/recordings');
+                await groupDetails(row.id);
+              }else await details(row.id);
+            }catch(e){alert(e.message)}
+          };
+          list.append(button);
+        }
+        monitor.append(list);
+      }
+    }catch{monitor.textContent='暂时无法获取转录状态，请刷新重试'}
+  }
+  setInterval(()=>{if(!document.hidden&&!monitor.querySelector('details[open]'))refreshAsr()},60000);
   const doctorFilter=$('doctorFilter'), siteFilter=$('clinicFilter'), statusFilter=$('statusFilter');
   function filtered(){
     const q=$('search').value.trim().toLowerCase(), status=statusFilter.value;
@@ -36,6 +73,7 @@
     doctorFilter.value=unique.has(old)?old:'';
   }
   async function load(){
+    void refreshAsr();
     $('refresh').disabled=true;
     try{
       const [list,flow,groups]=await Promise.all(['/tasks','/dashboard/visits','/recordings'].map(path=>api.request(path)));
@@ -79,7 +117,7 @@
   function renderGroups(){
     const rows=groupRows.filter(r=>(!$('groupCommunity').value||r.community_id===$('groupCommunity').value)&&(!$('groupRoundFilter').value||String(r.group_round)===$('groupRoundFilter').value)&&(!$('groupStatus').value||r.draft_state===$('groupStatus').value));
     $('groupCount').textContent=rows.length+' 场活动';
-    $('groupBody').innerHTML=rows.map(r=>`<tr><td>${api.esc(r.community_name)}</td><td>${api.esc(r.doctor_name)}</td><td>第 ${r.group_round} 次</td><td>${fmt(r.created_at)}</td><td>${r.draft_state==='finalized'?'已归档':r.draft_state==='abandoned'?'已放弃':'未完成'}</td><td>${api.esc(r.transcription_status)}</td><td><button class="linkbtn" data-group="${api.esc(r.id)}">查看</button></td></tr>`).join('')||'<tr><td colspan="7" class="empty">暂无团体活动记录</td></tr>';
+    $('groupBody').innerHTML=rows.map(r=>`<tr><td>${api.esc(r.community_name)}</td><td>${api.esc(r.doctor_name)}</td><td>第 ${r.group_round} 次</td><td>${fmt(r.completed_at||r.created_at)}</td><td>${r.draft_state==='finalized'?'已归档':r.draft_state==='abandoned'?'已放弃':'未完成'}</td><td>${api.esc(r.transcription_status)}</td><td><button class="linkbtn" data-group="${api.esc(r.id)}">查看</button>${archiveActions(r)}</td></tr>`).join('')||'<tr><td colspan="7" class="empty">暂无团体活动记录</td></tr>';
   }
   async function groupDetails(id){
     const r=groupRows.find(item=>item.id===id), transcript=await api.request(`/recordings/${id}/transcript`);
@@ -111,7 +149,7 @@
           const tip=[fmt(v.completed_at),v.community_name,v.doctor_name].join(' · ');
           return `<td><button class="visitNode" title="${esc(tip)}" aria-label="第${i+1}次 ${esc(tip)}" data-detail="${esc(v.id)}">✓ ${new Date(v.completed_at).toLocaleDateString('zh-CN',{month:'2-digit',day:'2-digit'})}</button></td>`;
         }).join('');
-        return `<tr><td>${esc(p.patient_name)}</td><td>${esc(p.patient_code)}</td>${cells}<td><b>${p.completed_visits}/6</b></td></tr>`;
+        return `<tr><td>${esc(p.patient_name)}</td><td>${esc(p.patient_code)}</td>${cells}<td><b>${p.completed_visits}/6</b> 实际 ${flow.length} 次${flow.slice(6).map((v,i)=>`<button class="visitNode" data-detail="${esc(v.id)}">第${i+7}次</button>`).join('')}</td></tr>`;
       }).join('')||empty(9);
     }else if(level===1&&site){
       title.textContent=site.name+' · 医生工作量';
@@ -126,9 +164,9 @@
   }
   function renderRecords(rows){
     const ids=new Set(rows.map(t=>t.id)); const visible=records.filter(r=>(!doctorFilter.value||r.staff_id===doctorFilter.value)&&r.task_ids.some(id=>ids.has(id)));
-    $('recordCount').textContent=visible.length+' 条录音'+(visible.length>300?'（显示最近 300 条；导出包含全部）':'');
+    $('recordCount').textContent=visible.length+' 条录音';
     const preview=(r,key)=>r.patients.slice(0,3).map(p=>api.esc(p[key])).join('<br>')+(r.patients.length>3?'<br>…':'');
-    $('recordBody').innerHTML=visible.slice(0,300).map(r=>`<tr><td>${api.esc(r.id)}</td><td>${api.esc(r.community_name)}</td><td>${api.esc(r.doctor_name)}</td><td>${preview(r,'patient_name')}</td><td>${preview(r,'patient_code')}</td><td>${r.patients.length}</td><td>${fmt(r.completed_at)}</td><td>${api.esc(r.transcription_status)}</td><td><button class="linkbtn" data-detail="${api.esc(r.id)}">查看详情</button></td></tr>`).join('')||'<tr><td colspan="9" class="empty">没有符合条件的记录</td></tr>';
+    $('recordBody').innerHTML=visible.map(r=>`<tr><td>${api.esc(r.id)}</td><td>${api.esc(r.community_name)}</td><td>${api.esc(r.doctor_name)}</td><td>${preview(r,'patient_name')}</td><td>${preview(r,'patient_code')}</td><td>${r.patients.length}</td><td>${fmt(r.completed_at)}</td><td>${api.esc(r.transcription_status)}</td><td><button class="linkbtn" data-detail="${api.esc(r.id)}">查看详情</button>${archiveActions(r)}</td></tr>`).join('')||'<tr><td colspan="9" class="empty">没有符合条件的记录</td></tr>';
   }
   async function details(id){
     const r=await api.request('/followups/'+id); const transcripts=await api.request('/followups/'+id+'/transcript');

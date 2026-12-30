@@ -92,14 +92,16 @@ def process(transcriber, job_id, record_id):
             audio = LocalStorage().path(record.audio_key)
         result = transcriber.transcribe(audio)
         with SessionLocal.begin() as db:
-            job = db.get(Job, job_id)
+            db.get(Record, record_id, with_for_update=True)
+            job = db.get(Job, job_id, with_for_update=True)
             if not job or job.status != "processing" or job.worker_id != WORKER_ID: return
             version = len(db.scalars(select(Transcript).where(Transcript.record_id == record_id)).all()) + 1
             db.add(Transcript(record_id=record_id, version=version, full_text=result["full_text"], segments=result["segments"], model_version=result["model"], language=result.get("language", "zh")))
             job.status = "completed"; job.lease_until = None; job.last_error = None
     except Exception as exc:
         with SessionLocal.begin() as db:
-            job = db.get(Job, job_id)
+            db.get(Record, record_id, with_for_update=True)
+            job = db.get(Job, job_id, with_for_update=True)
             if not job or job.status != "processing" or job.worker_id != WORKER_ID: return
             job.last_error = str(exc)[:2000]
             job.status = "failed" if job.attempts >= 3 else "retry_wait"

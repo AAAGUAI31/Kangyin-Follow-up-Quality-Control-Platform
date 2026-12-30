@@ -17,7 +17,7 @@ def visits():
     return (select(Task.patient_id.label("pid"), Record.id.label("rid"), func.min(Task.id).label("tid"))
             .select_from(RecordTask).join(Task, Task.id == RecordTask.task_id)
             .join(Record, Record.id == RecordTask.record_id)
-            .where(Record.kind == "patient", Record.draft_state == "finalized",
+            .where(Record.deleted_at.is_(None), Record.kind == "patient", Record.draft_state == "finalized",
                    Record.completed_at.is_not(None), Record.upload_status == "uploaded")
             .group_by(Task.patient_id, Record.id))
 
@@ -72,7 +72,7 @@ def task_rows(db, user, event=None, site=None, doctor=None, status=None):
         result.append(dict(id=t.id, event_id=t.event_id, event_name=activity, community_id=t.community_id,
                            community_name=community, patient_id=p.id, patient_code=p.patient_code,
                            patient_name=p.name, sex=p.sex, age=p.age, is_shared=t.is_shared,
-                           doctors=doctors, assigned_user_id=doctors[0]["id"] if len(doctors)==1 else None,
+                           actual_visits=totals.get(p.id,0), doctors=doctors, assigned_user_id=doctors[0]["id"] if len(doctors)==1 else None,
                            doctor_name="、".join(d["name"] for d in doctors) or "未分配", **info))
     return result
 
